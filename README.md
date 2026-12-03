@@ -1,4 +1,4 @@
-# Agent Name
+# L.E.O. — Lead Evaluation & Outreach
 
 > One sentence: what this agent does and for whom.
 
