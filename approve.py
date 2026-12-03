@@ -6,7 +6,12 @@ Usage:
   py approve.py <lead_id> --yes      skip the question (for scripts and tests)
 
 Only a lead still in pending_approval can change, so running it twice is
-refused. Nothing is sent: v1 has no email sending at all.
+refused.
+
+v2: approving also runs the post-approval step (outreach.py): the approved
+email goes into the outbox as sent (simulated; nothing is really emailed),
+the contact is logged and a follow-up check is scheduled. If that step
+fails, the lead stays approved and you can retry with `py outreach.py <id>`.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from db import DbError, get_lead, set_status
+from outreach import run_post_approval
 
 
 def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
@@ -52,6 +58,36 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
         return 1
 
     print(f"Lead {args.lead_id} is now {new_status}.")
+    if new_status == "approved":
+        return after_approval(args.lead_id)
+    return 0
+
+
+def after_approval(lead_id: str) -> int:
+    """Run the post-approval step and report it. Returns the exit code.
+
+    The approval itself already happened and stays: a failure here only
+    means the outbox/follow-up part needs a retry.
+    """
+    try:
+        result = run_post_approval(lead_id)
+    except Exception as e:  # run_post_approval shouldn't raise; this is a safety net
+        result = {"error": f"{type(e).__name__}: {e}"}
+    if result.get("error"):
+        print(f"The lead is approved, but the post-approval step failed: {result['error']}")
+        print(f"Retry it with:  py outreach.py {lead_id}")
+        return 1
+    if result.get("already_done"):
+        print("Post-approval step was already done earlier.")
+        return 0
+    sent = "recorded as sent" if result.get("outbox_new") else "was already in the outbox"
+    print(f"Outbox: the approved email to {result['to_email']} {sent} (simulated; nothing is emailed).")
+    if result.get("follow_up_at"):
+        print(f"Follow-up check: {result['follow_up_at'][:10]} ({result['follow_up_days']} days).")
+    else:
+        print("No follow-up: this lead was disqualified.")
+    if result.get("defaults_used"):
+        print(f"(Done by code with defaults: {', '.join(result['defaults_used'])}.)")
     return 0
 
 
