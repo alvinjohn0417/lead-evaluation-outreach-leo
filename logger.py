@@ -55,7 +55,8 @@ def log_run(
         resp = httpx.post(
             f"{url.rstrip('/')}/rest/v1/{TABLE}",
             json=row,
-            headers=_auth_headers(key),
+            # Don't send the inserted row back to us; we don't need it.
+            headers={**auth_headers(key), "Prefer": "return=minimal"},
             timeout=10,
         )
         resp.raise_for_status()  # turn 4xx/5xx responses into exceptions
@@ -63,8 +64,10 @@ def log_run(
         print(f"[logger] Failed to log run to Supabase: {e}")
 
 
-def _auth_headers(key: str) -> dict[str, str]:
+def auth_headers(key: str) -> dict[str, str]:
     """Build the Supabase auth headers for either key format.
+
+    Shared with db.py, so both talk to Supabase the same way.
 
     New-format secret keys (`sb_secret_...`) are not JWTs. They go in the
     `apikey` header only: Supabase's gateway checks them and picks the
@@ -75,8 +78,7 @@ def _auth_headers(key: str) -> dict[str, str]:
     `apikey` identifies the project, and the Bearer token decides which
     database role the request runs as.
     """
-    # Don't send the inserted row back to us; we don't need it.
-    headers = {"apikey": key, "Prefer": "return=minimal"}
+    headers = {"apikey": key}
     if not key.startswith("sb_"):
         headers["Authorization"] = f"Bearer {key}"
     return headers

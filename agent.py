@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from db import DbError, save_lead
 from drafting import Draft, cold_template, draft_email
 from fencing import fence, new_nonce
 from fetch import fetch_page
@@ -406,8 +407,8 @@ def make_draft(lead: Lead, research: dict[str, Any], tier: str, state: RunState)
 def run_lead(data: Any, save: bool = True) -> dict[str, Any]:
     """Validate, research and score one lead. Always logs exactly one run.
 
-    save: write the result to the `leads` table. Not built yet (db.py comes
-    in Sunday's step 1), so for now every run is effectively a dry run.
+    save: write the result to the `leads` table as pending_approval. False
+    for dry runs (evals). Raises db.DbError if saving fails.
     """
     start = time.monotonic()
     state: RunState | None = None
@@ -443,8 +444,18 @@ def run_lead(data: Any, save: bool = True) -> dict[str, Any]:
             "draft_source": draft.source,
             "uses_finding": draft.uses_finding,
             "stopped_reason": stopped_reason,
-            "lead_id": None,  # set once db.py saves the lead
+            "lead_id": None,
+            "status": "not_saved",
         })
+        if save:
+            try:
+                result["lead_id"] = save_lead({**lead.to_dict(), **result})
+            except DbError as e:
+                # Record why in the run log (the finally below), then let it
+                # propagate: losing a lead must not look like success.
+                result["error"] = f"Save failed: {e}"
+                raise
+            result["status"] = "pending_approval"
         return result
     finally:
         # `finally` runs even after `return` or an exception, so every run is
