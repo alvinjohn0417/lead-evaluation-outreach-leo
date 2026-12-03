@@ -46,6 +46,7 @@ HARD_DEADLINE_S = 60  # after this, stop and keep what we have
 MAX_TURNS = 8  # research turns per lead; a safety net if the model keeps talking without tools
 RESEARCH_MAX_TOKENS = 2000  # a short cap keeps each turn fast
 DRAFT_RESERVE_S = 12  # seconds a model draft needs; less left -> template
+REVIEW_RESERVE_S = 8  # seconds the self-review needs; less left -> skip it
 
 # Caps on what we keep from the model's answer, so a runaway or manipulated
 # answer can't bloat the database.
@@ -610,13 +611,18 @@ def make_draft(lead: Lead, research: dict[str, Any], tier: str, decision: dict[s
     there isn't enough time left.
 
     A model draft can take two calls (draft + one retry), so we only start
-    one if DRAFT_RESERVE_S seconds remain before the hard deadline.
+    one if DRAFT_RESERVE_S seconds remain before the hard deadline. Its
+    self-review is one more call, started only if REVIEW_RESERVE_S remain
+    (PLAN-v2 decision 4: keep 60 s, skip the review when time is short).
     """
     action = decision["action"]
+    # time.monotonic() value after which the self-review is skipped.
+    review_until = state.start + HARD_DEADLINE_S - REVIEW_RESERVE_S
     if action == "ask_clarifying_question":
-        template, write = clarify_template, lambda: draft_question(lead, research, decision.get("question", ""))
+        template, write = clarify_template, lambda: draft_question(
+            lead, research, decision.get("question", ""), review_until=review_until)
     else:
-        template, write = cold_template, lambda: draft_email(lead, research)
+        template, write = cold_template, lambda: draft_email(lead, research, review_until=review_until)
     # Belt and braces: clean_decision never lets a cold lead get draft_reply,
     # but if it ever did, the cold lead still gets no pitch.
     if action == "disqualify" or (action == "draft_reply" and tier == "cold"):
@@ -637,6 +643,9 @@ def make_draft(lead: Lead, research: dict[str, Any], tier: str, decision: dict[s
         # Logged so agent_runs shows why a draft was retried or replaced by
         # the template (e.g. "body has 131 words").
         state.tool_log.append({"name": "draft", "input": {"action": action}, "output": "rejected: " + " | ".join(draft.rejections), "is_error": draft.source != "model"})
+    if draft.self_review is not None:
+        state.tool_log.append({"name": "self_review", "input": {"action": action}, "output": json.dumps(draft.self_review)[:1000],
+                               "is_error": "skipped" in draft.self_review})
     return draft
 
 
@@ -692,6 +701,8 @@ def run_lead(data: Any, save: bool = True) -> dict[str, Any]:
             # Why model drafts were rejected, if they were; not saved, but
             # shows in the evals and the run log.
             "draft_rejections": draft.rejections,
+            # v2: saved in leads.self_review (None for template drafts).
+            "self_review": draft.self_review,
             "uses_finding": draft.uses_finding,
             "stopped_reason": stopped_reason,
             "lead_id": None,

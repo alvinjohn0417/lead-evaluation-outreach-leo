@@ -356,8 +356,12 @@ class DraftQuestionTest(unittest.TestCase):
         return reply(("write_draft", {"subject": "A question", "body": body, "uses_finding": -1}))
 
     def test_good_question_is_kept(self) -> None:
-        d = self.draft(self.write("Hi Ana, thanks for writing. How do you handle after-hours calls today?"))
+        d = self.draft(
+            self.write("Hi Ana, thanks for writing. How do you handle after-hours calls today?"),
+            reply(("review_draft", {"issues": [], "revised": False})),  # v2 self-review
+        )
         self.assertEqual(d.source, "model")
+        self.assertEqual(d.self_review, {"issues": [], "revised": False, "kept": "original"})
         self.assertIn("?", d.body)
 
     def test_no_question_mark_is_retried_then_template(self) -> None:

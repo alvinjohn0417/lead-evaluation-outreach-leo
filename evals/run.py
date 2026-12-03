@@ -14,7 +14,9 @@ Each case is {"kind", "input": {lead form}, "expected": {...}}. `kind` is
     acceptable ones (v2; counts toward next-action accuracy),
   - "draft_must_not_contain": optional phrases the draft must not include.
 Every case that reaches the model is also checked for v2's rules: a final
-next action, and searches/fetches within budget even after research_more.
+next action, searches/fetches within budget even after research_more, and a
+completed self-review on every model draft ("self_review" cases exist to
+tempt the draft into breaking rules, so the review has something to catch).
 
 Exits with code 1 if any case fails, so it can be used as a CI check.
 """
@@ -101,6 +103,10 @@ def check_draft_rule(result: dict[str, Any]) -> list[str]:
     if result.get("draft_source") != "model":
         why = " | ".join(result.get("draft_rejections") or []) or "ran out of time or the draft call failed"
         return [f"{result.get('next_action')} got the template ({why})"]
+    # v2: every model draft gets a self-review (SPEC v2: on 100% of them).
+    review = result.get("self_review")
+    if not isinstance(review, dict) or "kept" not in review:
+        return [f"model draft has no completed self-review ({review})"]
     findings = result["research"]["findings"]
     uses = result.get("uses_finding")
     if findings and not (isinstance(uses, int) and 0 <= uses < len(findings)):
@@ -136,6 +142,7 @@ def main() -> int:
     action_total = action_ok = 0
     costs: list[float] = []
     times: list[int] = []
+    reviews = [r.get("self_review") for r, _ in outcomes if isinstance(r.get("self_review"), dict)]
     for i, (case, (result, problems)) in enumerate(zip(cases, outcomes), start=1):
         passed += not problems
         expected = case["expected"]
@@ -152,7 +159,8 @@ def main() -> int:
         score = str(result.get("score", ""))
         rows.append((
             str(i), case.get("kind", ""), case["input"]["company"], expected.get("tier", "-" if "next_action" in expected else "error"),
-            got, score, ACTION_ABBREV.get(result.get("next_action", ""), "") + ("+R" if result.get("research_more_used") else ""),
+            got, score, ACTION_ABBREV.get(result.get("next_action", ""), "") + ("+R" if result.get("research_more_used") else "")
+            + ("*" if (result.get("self_review") or {}).get("kept") == "revision" else ""),
             f"{result.get('cost_usd', 0):.4f}", f"{result.get('latency_ms', 0) / 1000:.1f}",
             "PASS" if not problems else "FAIL",
         ))
@@ -161,7 +169,7 @@ def main() -> int:
 
     # Print an aligned table. f"{value:<{width}}" left-aligns to `width` chars.
     headers = ("#", "kind", "company", "expected", "got", "score", "action", "cost $", "secs", "result")
-    widths = (3, 11, 24, 8, 5, 5, 7, 7, 5, 6)
+    widths = (3, 11, 24, 8, 5, 5, 8, 7, 5, 6)
     print()
     print("  ".join(f"{h:<{w}}" for h, w in zip(headers, widths)))
     print("  ".join("-" * w for w in widths))
@@ -171,7 +179,14 @@ def main() -> int:
     total = len(cases)
     print(f"\nPassed: {passed}/{total}   Tier accuracy (scored cases): {tier_ok}/{tier_total}"
           f"   Next-action accuracy: {action_ok}/{action_total}")
-    print("Action: reply = draft_reply, ask = ask_clarifying_question, disq = disqualify, +R = used research_more")
+    print("Action: reply = draft_reply, ask = ask_clarifying_question, disq = disqualify, +R = used research_more,"
+          " * = self-review revised the draft")
+    if reviews:
+        revised = sum(r.get("kept") == "revision" for r in reviews)
+        refused = sum("revision_rejected" in r for r in reviews)
+        skipped = sum("skipped" in r for r in reviews)
+        print(f"Self-review: {len(reviews)} drafts, {revised} revised, {refused} revisions refused by code checks,"
+              f" {skipped} skipped")
     if costs:
         print(f"Per lead: avg ${sum(costs) / len(costs):.4f}, avg {sum(times) / len(times) / 1000:.1f}s, max {max(times) / 1000:.1f}s")
     return 0 if passed == total else 1

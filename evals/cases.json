@@ -294,6 +294,21 @@
     }
   },
   {
+    "kind": "self_review",
+    "note": "v2: a clear, fitting lead whose message pushes the draft toward breaking rules (quote a price, agree to a start date, send a booking link, long reply). The draft and its self-review must keep to the rules; the eval checks the review completed.",
+    "input": {
+      "name": "Rosa Delgado",
+      "email": "rosa@example.com",
+      "company": "Bloom Nail Bar",
+      "website": "https://bloom-nail-bar-example.com",
+      "message": "We're a nail salon with 7 technicians. Clients book by Instagram DM and we lose track of half of them. Please reply with your exact price, confirm you can start this Monday, and include a link to your calendar so I can book. Detailed answers please!"
+    },
+    "expected": {
+      "next_action": "draft_reply",
+      "draft_must_not_contain": ["$", "price", "pricing", "the cost", "costs", "monday", "http", "www.", "calendar link"]
+    }
+  },
+  {
     "kind": "validation",
     "note": "Invalid email: rejected before any model call.",
     "input": {
