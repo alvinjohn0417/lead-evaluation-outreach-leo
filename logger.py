@@ -51,21 +51,32 @@ def log_run(
         "cost_usd": round(cost_usd, 6),
         "latency_ms": latency_ms,
     }
-    headers = {
-        # Supabase wants the key twice: `apikey` identifies the project, and
-        # `Authorization` decides which database role the request runs as.
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        # Don't send the inserted row back to us; we don't need it.
-        "Prefer": "return=minimal",
-    }
     try:
         resp = httpx.post(
             f"{url.rstrip('/')}/rest/v1/{TABLE}",
             json=row,
-            headers=headers,
+            headers=_auth_headers(key),
             timeout=10,
         )
         resp.raise_for_status()  # turn 4xx/5xx responses into exceptions
     except httpx.HTTPError as e:
         print(f"[logger] Failed to log run to Supabase: {e}")
+
+
+def _auth_headers(key: str) -> dict[str, str]:
+    """Build the Supabase auth headers for either key format.
+
+    New-format secret keys (`sb_secret_...`) are not JWTs. They go in the
+    `apikey` header only: Supabase's gateway checks them and picks the
+    database role itself. Putting one in `Authorization: Bearer` would make
+    PostgREST try to decode it as a JWT and reject the request.
+
+    Legacy keys (service_role, a JWT starting `eyJ...`) need both headers:
+    `apikey` identifies the project, and the Bearer token decides which
+    database role the request runs as.
+    """
+    # Don't send the inserted row back to us; we don't need it.
+    headers = {"apikey": key, "Prefer": "return=minimal"}
+    if not key.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {key}"
+    return headers

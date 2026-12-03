@@ -19,7 +19,7 @@ create index if not exists agent_runs_agent_created_idx
     on public.agent_runs (agent_name, created_at desc);
 
 -- Row Level Security (RLS): with RLS on and no policies, the public "anon"
--- key can't read or write this table at all. Only the service-role key, which
--- bypasses RLS, can. That's why SUPABASE_KEY must be the service-role key
+-- key can't read or write this table at all. Only the secret key, which
+-- bypasses RLS, can. That's why SUPABASE_KEY must be the secret key
 -- and must stay server-side in .env, never in a browser or a git commit.
 alter table public.agent_runs enable row level security;
