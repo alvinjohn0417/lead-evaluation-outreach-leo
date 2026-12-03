@@ -1,10 +1,10 @@
 # L.E.O. — Lead Evaluation & Outreach
 
-> One sentence: what this agent does and for whom.
+L.E.O. researches inbound leads, scores how well they fit, and drafts a personal follow-up email for a freelancer or small agency to approve before anything is sent.
 
 ## Problem
 
-_What problem does this solve? Who has it, and how do they handle it today? Why is an agent a good fit?_
+Freelancers and small agencies lose deals because researching and replying to each inbound lead by hand takes 15–20 minutes, and many of those leads turn out to be a poor fit.
 
 ## Demo
 
