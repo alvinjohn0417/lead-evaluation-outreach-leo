@@ -11,7 +11,6 @@ Freelancers and small agencies lose deals because researching and replying to ea
 **Video:** _[demo video link: coming soon]_
 
 ![L.E.O. screenshot: a scored lead with its draft, before approval](docs/screenshot.png)
-<!-- Placeholder: add docs/screenshot.png -->
 
 One lead from the command line (`LEO_DRY_RUN=1` so nothing is saved; output shortened):
 
