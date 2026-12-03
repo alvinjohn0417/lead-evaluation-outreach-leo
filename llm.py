@@ -84,8 +84,14 @@ def call_llm(
     tools: list[dict[str, Any]] | None = None,
     model: str = DEFAULT_MODEL,
     max_tokens: int = 16000,
+    tool_choice: str | None = None,
 ) -> LLMResponse:
-    """Send one request to the model and return a provider-neutral response."""
+    """Send one request to the model and return a provider-neutral response.
+
+    tool_choice: None lets the model decide whether to call a tool. A tool's
+    name forces the model to call exactly that tool on this turn, e.g. to
+    make it submit its structured answer when the research budget runs out.
+    """
     # Anthropic takes the system prompt as a separate `system` argument rather
     # than as a message, so pull a leading system message out of the list.
     system = None
@@ -102,6 +108,12 @@ def call_llm(
         kwargs["system"] = system
     if tools:
         kwargs["tools"] = [_to_anthropic_tool(t) for t in tools]
+    if tool_choice is not None:
+        if not tools or tool_choice not in {t["name"] for t in tools}:
+            # Fail here with a clear message rather than as an API error.
+            raise ValueError(f"tool_choice {tool_choice!r} is not one of the tools passed")
+        # Anthropic's format for "you must call this tool now".
+        kwargs["tool_choice"] = {"type": "tool", "name": tool_choice}
 
     # perf_counter is a high-resolution clock meant for measuring durations
     # (unlike time.time(), it never jumps if the system clock changes).
