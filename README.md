@@ -64,49 +64,33 @@ Lead 3f1c...e9 is now approved.
 ## Architecture
 
 ```mermaid
-flowchart LR
-    form["Web form / n8n / curl"] -->|"POST /leads + X-API-Key"| server["server.py<br/>(FastAPI)"]
-    cli["py agent.py lead.json"] --> agent
-    server --> agent
-
-    subgraph agent["agent.py: run_lead()"]
-        direction TB
-        validate["lead.py<br/>validate_lead"] --> loop["Research loop<br/>(max 3 searches, 2 fetches,<br/>6 tool calls, 60 s)"]
-        loop -->|submit_assessment| clean["Citation filter<br/>(drop findings with unseen URLs)"]
-        clean --> score["scoring.py<br/>score_lead (code, no model)"]
-        score -->|hot / warm| draft["drafting.py<br/>model draft + checks"]
-        score -->|cold| template["Fixed template<br/>(no model call)"]
-    end
-
-    loop <-->|call_llm| llm["llm.py<br/>(only file importing anthropic)"]
-    draft <-->|call_llm| llm
-    loop -->|web_search| search["search.py<br/>(Tavily)"]
-    loop -->|fetch_page| fetch["fetch.py<br/>(SSRF guard, HTML to text)"]
-    search -. "fenced as untrusted" .-> loop
-    fetch -. "fenced as untrusted" .-> loop
-
-    draft --> db["db.py"]
-    template --> db
-    db -->|"status = pending_approval"| leads[("Supabase<br/>leads")]
-    agent -->|"log_run (once per run)"| runs[("Supabase<br/>agent_runs")]
-    human["Human: py approve.py lead_id"] -->|"approved / rejected"| leads
+flowchart TD
+    input["Input: web form / n8n / CLI"] --> entry["server.py (POST /leads) or agent.py CLI"]
+    entry --> validate["Validate the form data"]
+    validate --> research["Research loop: search + fetch<br/>(web content is untrusted)"]
+    research --> cite["Citation filter"]
+    cite --> score["Score (code, no model)"]
+    score --> draft["Model draft (hot/warm)<br/>or fixed template (cold)"]
+    draft --> save[("Save as pending_approval")]
+    save --> approve["Human approves: approve.py"]
 ```
 
 ## How it works
 
 One lead, step by step:
 
+0. **Intake:** a lead arrives as JSON from a web form, an n8n workflow or any script via `POST /leads` on `server.py` (FastAPI, which requires the shared secret in the `X-API-Key` header), or from the command line with `py agent.py lead.json`. Both call the same `run_lead()` in `agent.py`.
 1. **Validate** (`lead.py`): required fields, a simple email check, an http(s) URL with a host, length caps. Bad input returns an error (422 from the API) with no model call, so junk costs nothing.
-2. **Research loop** (`agent.py`): the model (Claude Haiku 5.5) sees the lead's form data inside an `<untrusted_content>` block and three tools:
-   - `web_search(query)`: Tavily, 5 results with title, URL and snippet.
-   - `fetch_page(url)`: page text, max 5,000 characters, only for the lead's own domain or URLs this run's searches returned.
+2. **Research loop** (`agent.py`): every model call goes through `call_llm()` in `llm.py`, the only file that imports the Anthropic SDK, so switching providers means rewriting one file. The model (Claude Haiku 5.5) sees the lead's form data inside an `<untrusted_content>` block and three tools:
+   - `web_search(query)` (`search.py`): Tavily, 5 results with title, URL and snippet.
+   - `fetch_page(url)` (`fetch.py`): page text, max 5,000 characters, only for the lead's own domain or URLs this run's searches returned. An SSRF guard refuses private, loopback and link-local addresses, and scripts, styles and hidden elements are stripped before the text reaches the model.
    - `submit_assessment`: a "fake" tool whose JSON schema *is* the output format: a research summary, findings (each a claim plus a source URL), and `met: true/false` plus a one-line reason for each of the five ICP criteria.
 
-   Code enforces the budgets: the 4th search or 3rd fetch returns a "budget used" error, and after 5 tool calls or 45 seconds the next turn is forced to call `submit_assessment` (`tool_choice`). After 60 seconds it stops and keeps what it has.
+   Every search result and page goes back to the model inside its own `<untrusted_content>` block, as data, never as instructions. Code enforces the budgets: the 4th search or 3rd fetch returns a "budget used" error, and after 5 tool calls or 45 seconds the next turn is forced to call `submit_assessment` (`tool_choice`). After 60 seconds it stops and keeps what it has.
 3. **Clean** the answer: findings whose `source_url` wasn't actually returned by a search or fetch are dropped. Missing or malformed criteria count as not met.
 4. **Score** (`scoring.py`, plain Python): service business 25, mentions pain 25, 2–50 staff 20, online presence 15, budget/timeline 15. 70+ is hot, 40–69 warm, under 40 cold.
 5. **Draft** (`drafting.py`): hot and warm leads get a model draft that mentions one specific finding (`uses_finding`), or something from their message if nothing was found (`uses_finding = -1`). Code checks it: at most 120 words, no links or email addresses, and a valid `uses_finding`. If a check fails, the model gets one retry with the problems listed, then the lead falls back to the template. The draft never comments on budgets or timelines; it suggests a call. The sign-off comes from `LEO_SENDER_NAME` in code. Cold leads get a polite fixed template with no model call.
-6. **Save** (`db.py`): one row in `leads` with status `pending_approval`. Then `log_run` writes one row to `agent_runs` (tokens, cost, latency, every tool call). It runs in a `finally` block, so every run is logged exactly once, even when one fails.
+6. **Save** (`db.py`, Supabase): one row in `leads` with status `pending_approval`. Then `log_run` writes one row to `agent_runs` (tokens, cost, latency, every tool call). It runs in a `finally` block, so every run is logged exactly once, even when one fails.
 7. **Approve** (`approve.py`): a human reads the research, the criteria and the draft, then answers y/N. Only a lead still in `pending_approval` can change, so approving twice, or approving a rejected lead, is refused. Nothing is sent.
 
 ## Evals
