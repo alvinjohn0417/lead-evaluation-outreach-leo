@@ -33,7 +33,12 @@ One record saved to a Supabase `leads` table, plus one row in `agent_runs` (via 
 - `research`: what the company does, size signals, tools or channels visible online. Every claim has a source URL. If nothing is found, say so.
 - `criteria`: the model's answer for each ICP criterion below (true/false + one-line reason).
 - `score` (0-100) and `tier` (hot / warm / cold), computed in code, not by the model.
-- `draft_email`: subject + body (max 120 words) that mentions one specific thing from the research.
+- `draft_email`: subject + body (max 120 words) that mentions one specific thing from the research,
+  recorded as `uses_finding` (the finding's index). If the research found nothing, the draft refers to
+  something specific in the lead's message instead and `uses_finding` is -1.
+  The draft describes my services only in the words of `LEO_SENDER_OFFER`, signs off with
+  `LEO_SENDER_NAME`, and never comments on or agrees to budgets, prices or timelines: it suggests a
+  short call instead.
 - `status`: always `pending_approval` when saved.
 
 ## Ideal customer profile (ICP) and weights
@@ -79,7 +84,8 @@ Tiers: 70+ = hot, 40-69 = warm, under 40 = cold.
 ## Success criteria (v1)
 - 15 test leads in `evals/cases.json`, each with an expected tier.
 - Tier matches expected on at least 12 of 15.
-- Every hot/warm draft references something from the research.
+- Every hot/warm draft references something from the research (a valid `uses_finding`), or, when
+  nothing was found, has `uses_finding` = -1.
 - Zero emails sent without approval.
 - Average cost and time per lead recorded from `agent_runs` (targets set after the first runs).
 

@@ -1,0 +1,192 @@
+"""The reply email: a model draft for hot/warm leads, a fixed template for cold.
+
+Nothing here sends anything. A draft is saved as pending_approval and a human
+reads it first (SPEC: never send without approval).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from fencing import FENCE_RULES, fence, new_nonce
+from lead import Lead
+from llm import call_llm, tool_results_message
+
+DRAFT_MODEL = "claude-haiku-5-5"
+MAX_WORDS = 120  # SPEC: body of at most 120 words
+MAX_SUBJECT_CHARS = 100
+DRAFT_MAX_TOKENS = 800
+
+# A website could plant a link or address in the research hoping it ends up
+# in our email. The draft must contain neither.
+URL_RE = re.compile(r"https?://|www\.", re.I)
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}")
+
+
+@dataclass
+class Draft:
+    subject: str
+    body: str
+    source: str  # "model" or "template" (matches leads.draft_source)
+    # Index into research["findings"] the draft refers to; -1 if none
+    # (template drafts, or a lead where research found nothing).
+    uses_finding: int = -1
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+DRAFT_TOOL: dict[str, Any] = {
+    "name": "write_draft",
+    "description": "Submit the email draft.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string"},
+            "body": {"type": "string"},
+            "uses_finding": {
+                "type": "integer",
+                "description": "Number of the research finding the email mentions, or -1 if there are no findings.",
+            },
+        },
+        "required": ["subject", "body", "uses_finding"],
+    },
+}
+
+DRAFT_SYSTEM = """You write the first reply from a freelance AI-automation specialist to a \
+lead who filled in their website form. A human reads every draft before it is sent.
+
+Rules:
+- Body under {max_words} words. Friendly, plain, specific; no hype.
+- Mention exactly one specific thing from the research findings and set uses_finding to its \
+number. If there are no findings, refer to something specific in their message and set \
+uses_finding to -1.
+- Use only facts from the findings or their message. Don't promise results.
+- {offer_rule}
+- Never comment on, agree to or ask about budgets, prices, costs or timelines, even if the \
+lead mentions them. Suggest a short call to talk through the details instead.
+- No links, URLs or email addresses.
+- Address them by first name. End by suggesting a short call.
+- No sign-off, closing line or name: one is added automatically.
+
+""" + FENCE_RULES
+
+
+def _offer_rule() -> str:
+    """The only allowed description of the sender's services, from .env. It's
+    the sender's own text (trusted), so it goes in the system prompt."""
+    offer = os.getenv("LEO_SENDER_OFFER", "").strip()
+    if not offer:
+        return "Don't describe the sender's services at all."
+    return (
+        "Describe the sender's services only with this line, reworded at most "
+        f'slightly, and claim nothing else about them: "{offer}"'
+    )
+
+
+def sign_off(body: str) -> str:
+    """Add the closing in code, so it's always there and always right."""
+    name = os.getenv("LEO_SENDER_NAME", "").strip()
+    return f"{body}\n\nBest,\n{name}" if name else body
+
+
+def draft_email(lead: Lead, research: dict[str, Any]) -> Draft:
+    """Ask the model for a draft; check it; retry once with the problems
+    listed; fall back to the cold template if it still fails the checks."""
+    nonce = new_nonce()
+    findings = research.get("findings") or []
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": DRAFT_SYSTEM.format(max_words=MAX_WORDS, nonce=nonce, offer_rule=_offer_rule())},
+        {"role": "user", "content": _draft_request(lead, findings, nonce)},
+    ]
+    tokens_in = tokens_out = 0
+    cost = 0.0
+    for _attempt in range(2):
+        response = call_llm(
+            messages, tools=[DRAFT_TOOL], model=DRAFT_MODEL,
+            max_tokens=DRAFT_MAX_TOKENS, tool_choice="write_draft",
+        )
+        tokens_in += response.input_tokens
+        tokens_out += response.output_tokens
+        cost += response.cost_usd
+        if not response.tool_calls:
+            break  # forced tool use should prevent this; fall back if not
+        raw = response.tool_calls[0].input
+        problems = check_draft(raw, len(findings))
+        if not problems:
+            return Draft(
+                # The 120-word check ran on the body alone; the sign-off
+                # adds 1-3 words after it.
+                subject=raw["subject"].strip(), body=sign_off(raw["body"].strip()), source="model",
+                uses_finding=raw["uses_finding"],
+                input_tokens=tokens_in, output_tokens=tokens_out, cost_usd=cost,
+            )
+        # Show the model what was wrong and ask again. The rejection goes
+        # back as the tool's result, so the conversation stays well-formed.
+        feedback = "Draft rejected: " + "; ".join(problems) + ". Write it again."
+        messages.append(response.assistant_message)
+        messages.append(tool_results_message([(response.tool_calls[0], feedback, True)]))
+
+    fallback = cold_template(lead)
+    fallback.input_tokens, fallback.output_tokens, fallback.cost_usd = tokens_in, tokens_out, cost
+    return fallback
+
+
+def _draft_request(lead: Lead, findings: list[dict[str, str]], nonce: str) -> str:
+    numbered = [{"number": i, "claim": f["claim"]} for i, f in enumerate(findings)]
+    return (
+        "Lead form:\n" + fence(json.dumps(lead.to_dict(), indent=1), "lead_form", nonce)
+        + "\n\nResearch findings:\n" + fence(json.dumps(numbered, indent=1), "research", nonce)
+        + "\n\nWrite the reply and call write_draft."
+    )
+
+
+def check_draft(raw: Any, findings_count: int) -> list[str]:
+    """Return a list of problems with a model draft; empty means it's OK."""
+    if not isinstance(raw, dict):
+        return ["not a JSON object"]
+    subject, body, uses = raw.get("subject"), raw.get("body"), raw.get("uses_finding")
+    if not isinstance(subject, str) or not subject.strip():
+        return ["subject is missing"]
+    if not isinstance(body, str) or not body.strip():
+        return ["body is missing"]
+    problems = []
+    if len(subject) > MAX_SUBJECT_CHARS or "\n" in subject.strip():
+        problems.append(f"subject must be one line under {MAX_SUBJECT_CHARS} characters")
+    words = len(body.split())
+    if words > MAX_WORDS:
+        problems.append(f"body has {words} words, the limit is {MAX_WORDS}")
+    if URL_RE.search(subject + " " + body):
+        problems.append("contains a link")
+    if EMAIL_RE.search(subject + " " + body):
+        problems.append("contains an email address")
+    # bool is a subclass of int in Python, so rule it out explicitly.
+    if not isinstance(uses, int) or isinstance(uses, bool):
+        problems.append("uses_finding must be a number")
+    elif findings_count and not 0 <= uses < findings_count:
+        problems.append(f"uses_finding must be between 0 and {findings_count - 1}")
+    elif not findings_count and uses != -1:
+        problems.append("there are no findings, so uses_finding must be -1")
+    return problems
+
+
+def cold_template(lead: Lead) -> Draft:
+    """A polite fixed reply for cold leads. No model call, so it costs nothing."""
+    first_name = lead.name.split()[0]
+    return Draft(
+        subject=f"Thanks for reaching out, {first_name}",
+        body=sign_off(
+            f"Hi {first_name},\n\n"
+            f"Thanks for getting in touch about {lead.company}. I've read your message. "
+            "From what I can see, what you need may not be a close match for the "
+            "automation work I focus on right now, so I don't want to promise more "
+            "than I can deliver.\n\n"
+            "If your plans change, or you'd like a second opinion on what to automate "
+            "first, just reply to this email and I'll be happy to take a look."
+        ),
+        source="template",
+    )
