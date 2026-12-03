@@ -123,6 +123,11 @@ class SelfReviewTest(unittest.TestCase):
         self.assertIn("must ask the lead a question", d.self_review["revision_rejected"])
         self.assertTrue(d.body.startswith(q))
 
+    def test_minus_one_with_findings_says_what_to_do(self) -> None:
+        problems = drafting.check_draft({"subject": "s", "body": "b", "uses_finding": -1}, 3)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("mention one of them in the body and set uses_finding to its number (0-2)", problems[0])
+
     def test_issue_list_is_capped(self) -> None:
         d, _ = self.draft(write(), review(["x" * 1000] * 50, False))
         self.assertEqual(len(d.self_review["issues"]), drafting.MAX_ISSUES)
