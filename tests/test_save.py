@@ -21,6 +21,10 @@ COLD_ASSESSMENT: dict[str, Any] = {
     "research": {"summary": "Nothing found.", "nothing_found": True, "findings": []},
     "criteria": {key: {"met": False, "reason": "test"} for key in agent.CRITERIA},
 }
+# What agent.assess (research + next-action decision) returns for that lead.
+# Patching assess rather than research_loop: since v2, research_loop returns
+# a Submission and is followed by the decision step.
+COLD_RUN = (COLD_ASSESSMENT, "complete", {"action": "disqualify", "reason": "test", "question": ""})
 
 
 @unittest.skipUnless(supabase_configured(), "SUPABASE_URL / SUPABASE_KEY not set")
@@ -75,13 +79,17 @@ class SaveLeadTest(unittest.TestCase):
 
     def test_run_lead_saves_one_row_and_logs_once(self) -> None:
         form = {k: make_record()[k] for k in ("name", "email", "company", "website", "message")}
-        with mock.patch.object(agent, "research_loop", return_value=(COLD_ASSESSMENT, "complete")), \
+        with mock.patch.object(agent, "assess", return_value=COLD_RUN), \
                 mock.patch.object(agent, "log_run") as log_run:
             result = agent.run_lead(form, save=True)
         self.created.append(result["lead_id"])
 
         log_run.assert_called_once()  # CLAUDE.md: exactly one log per run
         self.assertEqual(result["status"], "pending_approval")
+        # A stale mock would make the run crash into the "error" path, which
+        # also ends cold; this makes sure the run really completed.
+        self.assertEqual(result["stopped_reason"], "complete")
+        self.assertEqual(result["next_action"], "disqualify")
         row = get_lead(result["lead_id"])
         assert row is not None
         self.assertEqual((row["tier"], row["score"], row["draft_source"]), ("cold", 0, "template"))
@@ -89,17 +97,18 @@ class SaveLeadTest(unittest.TestCase):
 
     def test_run_lead_dry_run_saves_nothing(self) -> None:
         form = {k: make_record()[k] for k in ("name", "email", "company", "website", "message")}
-        with mock.patch.object(agent, "research_loop", return_value=(COLD_ASSESSMENT, "complete")), \
+        with mock.patch.object(agent, "assess", return_value=COLD_RUN), \
                 mock.patch.object(agent, "log_run") as log_run, \
                 mock.patch.object(agent, "save_lead") as save:
             result = agent.run_lead(form, save=False)
         save.assert_not_called()
         log_run.assert_called_once()
         self.assertEqual(result["status"], "not_saved")
+        self.assertEqual(result["stopped_reason"], "complete")
 
     def test_save_failure_propagates_and_is_logged(self) -> None:
         form = {k: make_record()[k] for k in ("name", "email", "company", "website", "message")}
-        with mock.patch.object(agent, "research_loop", return_value=(COLD_ASSESSMENT, "complete")), \
+        with mock.patch.object(agent, "assess", return_value=COLD_RUN), \
                 mock.patch.object(agent, "log_run") as log_run, \
                 mock.patch.object(agent, "save_lead", side_effect=DbError("simulated outage")):
             with self.assertRaises(DbError):
@@ -112,7 +121,7 @@ class ValidationTest(unittest.TestCase):
     """No Supabase needed: bad input is rejected before anything else."""
 
     def test_invalid_lead_is_logged_without_model_call(self) -> None:
-        with mock.patch.object(agent, "research_loop") as loop, \
+        with mock.patch.object(agent, "assess") as loop, \
                 mock.patch.object(agent, "log_run") as log_run:
             result = agent.run_lead({**make_record(), "email": "nope"}, save=True)
         loop.assert_not_called()

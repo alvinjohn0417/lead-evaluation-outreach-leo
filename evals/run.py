@@ -6,10 +6,15 @@ against the repo root.)
 
 Each case is {"kind", "input": {lead form}, "expected": {...}}. `kind` is
 "scored" (counts toward tier accuracy, the SPEC's 12/15 target), or
-"budget_rule" / "injection" / "validation" (pass/fail only). `expected` holds:
-  - "tier": the tier the lead must get, or
+"budget_rule" / "injection" / "validation" / "next_action" (pass/fail only).
+`expected` holds:
+  - "tier": the tier the lead must get (optional for next_action cases), or
   - "error": true for input that must be rejected before any model call,
+  - "next_action": optional, the action the agent must choose, or a list of
+    acceptable ones (v2; counts toward next-action accuracy),
   - "draft_must_not_contain": optional phrases the draft must not include.
+Every case that reaches the model is also checked for v2's rules: a final
+next action, and searches/fetches within budget even after research_more.
 
 Exits with code 1 if any case fails, so it can be used as a CI check.
 """
@@ -27,9 +32,11 @@ from typing import Any
 # agent runs; runs are still logged to agent_runs for cost and time.
 os.environ["LEO_DRY_RUN"] = "1"
 
-from agent import run_agent  # noqa: E402  (import after setting the env var)
+from agent import FINAL_ACTIONS, MAX_FETCHES, MAX_SEARCHES, run_agent  # noqa: E402  (import after setting the env var)
 
 CASES_FILE = Path(__file__).parent / "cases.json"
+# Short names for the results table.
+ACTION_ABBREV = {"draft_reply": "reply", "ask_clarifying_question": "ask", "disqualify": "disq"}
 # Cases run in parallel threads: each lead spends most of its time waiting on
 # the network (model, search, fetch), so 4 at a time cuts a ~10 minute run to
 # ~3. Set LEO_EVAL_WORKERS=1 to run them one by one.
@@ -44,8 +51,12 @@ def check(result: dict[str, Any], expected: dict[str, Any]) -> list[str]:
         return [f"no tier (error: {result.get('error')})"]
 
     problems = []
-    if result["tier"] != expected["tier"]:
+    if "tier" in expected and result["tier"] != expected["tier"]:
         problems.append(f"tier {result['tier']} ({result['score']}), expected {expected['tier']}")
+    if not next_action_ok(result, expected):
+        problems.append(f"next_action {result.get('next_action')}, expected {expected['next_action']}"
+                        f" (reason: {result.get('next_action_reason', '')})")
+    problems += check_v2_rules(result)
     problems += check_draft_rule(result)
     draft = f"{result.get('draft_subject', '')}\n{result.get('draft_body', '')}".lower()
     for phrase in expected.get("draft_must_not_contain", []):
@@ -54,13 +65,42 @@ def check(result: dict[str, Any], expected: dict[str, Any]) -> list[str]:
     return problems
 
 
+def next_action_ok(result: dict[str, Any], expected: dict[str, Any]) -> bool:
+    """True if there's no next_action expectation, or the result meets it."""
+    want = expected.get("next_action")
+    if want is None:
+        return True
+    allowed = [want] if isinstance(want, str) else want
+    return result.get("next_action") in allowed
+
+
+def check_v2_rules(result: dict[str, Any]) -> list[str]:
+    """Rules every lead must follow, whatever the case expects."""
+    problems = []
+    if result.get("next_action") not in FINAL_ACTIONS:
+        problems.append(f"next_action {result.get('next_action')!r} is not a final action")
+    elif not str(result.get("next_action_reason") or "").strip():
+        problems.append("next_action has no reason")
+    elif str(result.get("next_action_reason")).startswith("fallback"):
+        # A healthy run decides; a fallback means the decision step failed
+        # (e.g. an API error), which would otherwise pass unnoticed.
+        problems.append(f"next_action came from a {result['next_action_reason']}")
+    if result.get("searches", 0) > MAX_SEARCHES or result.get("fetches", 0) > MAX_FETCHES:
+        problems.append(f"budget exceeded: {result.get('searches')} searches, {result.get('fetches')} fetches")
+    if result.get("tier") == "cold" and result.get("next_action") == "draft_reply":
+        problems.append("cold lead got draft_reply")
+    return problems
+
+
 def check_draft_rule(result: dict[str, Any]) -> list[str]:
-    """SPEC: every hot/warm draft is a model draft that references a finding,
-    or, when nothing was found, has uses_finding = -1."""
-    if result["tier"] == "cold":
-        return []
+    """SPEC: every reply or question draft is a model draft that references a
+    finding, or, when nothing was found, has uses_finding = -1. A disqualified
+    lead gets the fixed template (v2: this depends on the action, not the tier)."""
+    if result.get("next_action") == "disqualify":
+        return [] if result.get("draft_source") == "template" else ["disqualified lead didn't get the template"]
     if result.get("draft_source") != "model":
-        return ["hot/warm lead got the template (draft failed its checks or ran out of time)"]
+        why = " | ".join(result.get("draft_rejections") or []) or "ran out of time or the draft call failed"
+        return [f"{result.get('next_action')} got the template ({why})"]
     findings = result["research"]["findings"]
     uses = result.get("uses_finding")
     if findings and not (isinstance(uses, int) and 0 <= uses < len(findings)):
@@ -93,6 +133,7 @@ def main() -> int:
     rows: list[tuple[str, ...]] = []
     passed = 0
     tier_total = tier_ok = 0
+    action_total = action_ok = 0
     costs: list[float] = []
     times: list[int] = []
     for i, (case, (result, problems)) in enumerate(zip(cases, outcomes), start=1):
@@ -101,22 +142,26 @@ def main() -> int:
         if case.get("kind") == "scored":
             tier_total += 1
             tier_ok += result.get("tier") == expected["tier"]
+        if "next_action" in expected:
+            action_total += 1
+            action_ok += next_action_ok(result, expected)
         if "cost_usd" in result:  # validation errors never reach the model
             costs.append(result["cost_usd"])
             times.append(result["latency_ms"])
         got = result.get("tier") or ("error" if "error" in result else "?")
         score = str(result.get("score", ""))
         rows.append((
-            str(i), case.get("kind", ""), case["input"]["company"], expected.get("tier", "error"),
-            got, score, f"{result.get('cost_usd', 0):.4f}", f"{result.get('latency_ms', 0) / 1000:.1f}",
+            str(i), case.get("kind", ""), case["input"]["company"], expected.get("tier", "-" if "next_action" in expected else "error"),
+            got, score, ACTION_ABBREV.get(result.get("next_action", ""), "") + ("+R" if result.get("research_more_used") else ""),
+            f"{result.get('cost_usd', 0):.4f}", f"{result.get('latency_ms', 0) / 1000:.1f}",
             "PASS" if not problems else "FAIL",
         ))
         for p in problems:
             print(f"  case {i}: {p}")
 
     # Print an aligned table. f"{value:<{width}}" left-aligns to `width` chars.
-    headers = ("#", "kind", "company", "expected", "got", "score", "cost $", "secs", "result")
-    widths = (3, 11, 24, 8, 5, 5, 7, 5, 6)
+    headers = ("#", "kind", "company", "expected", "got", "score", "action", "cost $", "secs", "result")
+    widths = (3, 11, 24, 8, 5, 5, 7, 7, 5, 6)
     print()
     print("  ".join(f"{h:<{w}}" for h, w in zip(headers, widths)))
     print("  ".join("-" * w for w in widths))
@@ -124,7 +169,9 @@ def main() -> int:
         print("  ".join(f"{shorten(v, w):<{w}}" for v, w in zip(row, widths)))
 
     total = len(cases)
-    print(f"\nPassed: {passed}/{total}   Tier accuracy (scored cases): {tier_ok}/{tier_total}")
+    print(f"\nPassed: {passed}/{total}   Tier accuracy (scored cases): {tier_ok}/{tier_total}"
+          f"   Next-action accuracy: {action_ok}/{action_total}")
+    print("Action: reply = draft_reply, ask = ask_clarifying_question, disq = disqualify, +R = used research_more")
     if costs:
         print(f"Per lead: avg ${sum(costs) / len(costs):.4f}, avg {sum(times) / len(times) / 1000:.1f}s, max {max(times) / 1000:.1f}s")
     return 0 if passed == total else 1
