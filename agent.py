@@ -138,7 +138,9 @@ TOOLS: list[dict[str, Any]] = [
 CRITERIA_GUIDANCE: dict[str, str] = {
     "service_business": "From the message and research. Businesses serving local clients again and again count; one-off sellers, SaaS and big enterprises don't.",
     "mentions_pain": "From the lead's message only.",
-    "size_2_50": "From research (team page, staff mentions, number of locations) or the message. A solo person or a large chain is false.",
+    # "Concrete" matters: without it the same message ("our groomers") got
+    # true on one run and false on the next, flipping warm/hot (eval round 2).
+    "size_2_50": "Needs concrete evidence: a headcount or number of staff/locations in the message, or a team page or staff mentions found in research. A plural word alone ('our staff', 'our groomers') is not enough. A solo person or a large chain is false.",
     "online_presence": "True if the website has real content or you found other profiles (Google, Yelp, social media).",
     "budget_or_timeline": "From the lead's message only: an amount, a price range, or a date or timeframe.",
 }
@@ -399,6 +401,10 @@ def make_draft(lead: Lead, research: dict[str, Any], tier: str, state: RunState)
     state.input_tokens += draft.input_tokens
     state.output_tokens += draft.output_tokens
     state.cost_usd += draft.cost_usd
+    if draft.rejections:
+        # Logged so agent_runs shows why a draft was retried or replaced by
+        # the template (e.g. "body has 131 words").
+        state.tool_log.append({"name": "draft_email", "input": {}, "output": "rejected: " + " | ".join(draft.rejections), "is_error": draft.source != "model"})
     return draft
 
 

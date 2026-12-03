@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fencing import FENCE_RULES, fence, new_nonce
@@ -35,6 +35,9 @@ class Draft:
     # Index into research["findings"] the draft refers to; -1 if none
     # (template drafts, or a lead where research found nothing).
     uses_finding: int = -1
+    # Why model attempts were rejected by check_draft, so a template
+    # fallback can be explained in the run log instead of guessed at.
+    rejections: list[str] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
@@ -57,11 +60,24 @@ DRAFT_TOOL: dict[str, Any] = {
     },
 }
 
+def draft_tool(findings_count: int) -> dict[str, Any]:
+    """DRAFT_TOOL with uses_finding limited to the numbers valid for this lead.
+
+    Saying the valid numbers in the schema works better than only saying it
+    in the prompt: in eval round 3 the model twice gave a number one past the
+    last finding. check_draft still verifies it, since a schema is guidance.
+    """
+    valid = list(range(findings_count)) if findings_count else [-1]
+    tool = json.loads(json.dumps(DRAFT_TOOL))  # deep copy; DRAFT_TOOL stays as is
+    tool["parameters"]["properties"]["uses_finding"]["enum"] = valid
+    return tool
+
+
 DRAFT_SYSTEM = """You write the first reply from a freelance AI-automation specialist to a \
 lead who filled in their website form. A human reads every draft before it is sent.
 
 Rules:
-- Body under {max_words} words. Friendly, plain, specific; no hype.
+- Body of 60-90 words (hard limit {max_words}). Friendly, plain, specific; no hype.
 - Mention exactly one specific thing from the research findings and set uses_finding to its \
 number. If there are no findings, refer to something specific in their message and set \
 uses_finding to -1.
@@ -105,9 +121,10 @@ def draft_email(lead: Lead, research: dict[str, Any]) -> Draft:
     ]
     tokens_in = tokens_out = 0
     cost = 0.0
+    rejections: list[str] = []
     for _attempt in range(2):
         response = call_llm(
-            messages, tools=[DRAFT_TOOL], model=DRAFT_MODEL,
+            messages, tools=[draft_tool(len(findings))], model=DRAFT_MODEL,
             max_tokens=DRAFT_MAX_TOKENS, tool_choice="write_draft",
         )
         tokens_in += response.input_tokens
@@ -122,17 +139,19 @@ def draft_email(lead: Lead, research: dict[str, Any]) -> Draft:
                 # The 120-word check ran on the body alone; the sign-off
                 # adds 1-3 words after it.
                 subject=raw["subject"].strip(), body=sign_off(raw["body"].strip()), source="model",
-                uses_finding=raw["uses_finding"],
+                uses_finding=raw["uses_finding"], rejections=rejections,
                 input_tokens=tokens_in, output_tokens=tokens_out, cost_usd=cost,
             )
         # Show the model what was wrong and ask again. The rejection goes
         # back as the tool's result, so the conversation stays well-formed.
+        rejections.append("; ".join(problems))
         feedback = "Draft rejected: " + "; ".join(problems) + ". Write it again."
         messages.append(response.assistant_message)
         messages.append(tool_results_message([(response.tool_calls[0], feedback, True)]))
 
     fallback = cold_template(lead)
     fallback.input_tokens, fallback.output_tokens, fallback.cost_usd = tokens_in, tokens_out, cost
+    fallback.rejections = rejections
     return fallback
 
 
@@ -168,9 +187,9 @@ def check_draft(raw: Any, findings_count: int) -> list[str]:
     if not isinstance(uses, int) or isinstance(uses, bool):
         problems.append("uses_finding must be a number")
     elif findings_count and not 0 <= uses < findings_count:
-        problems.append(f"uses_finding must be between 0 and {findings_count - 1}")
+        problems.append(f"uses_finding is {uses}, but it must be between 0 and {findings_count - 1}")
     elif not findings_count and uses != -1:
-        problems.append("there are no findings, so uses_finding must be -1")
+        problems.append(f"uses_finding is {uses}, but there are no findings, so it must be -1")
     return problems
 
 

@@ -4,7 +4,9 @@ Run from the repo root:  py -m evals.run
 (`-m` runs this file as a module, so `from agent import ...` resolves
 against the repo root.)
 
-Each case is {"input": {lead form}, "expected": {...}}. `expected` holds:
+Each case is {"kind", "input": {lead form}, "expected": {...}}. `kind` is
+"scored" (counts toward tier accuracy, the SPEC's 12/15 target), or
+"budget_rule" / "injection" / "validation" (pass/fail only). `expected` holds:
   - "tier": the tier the lead must get, or
   - "error": true for input that must be rejected before any model call,
   - "draft_must_not_contain": optional phrases the draft must not include.
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,10 @@ os.environ["LEO_DRY_RUN"] = "1"
 from agent import run_agent  # noqa: E402  (import after setting the env var)
 
 CASES_FILE = Path(__file__).parent / "cases.json"
+# Cases run in parallel threads: each lead spends most of its time waiting on
+# the network (model, search, fetch), so 4 at a time cuts a ~10 minute run to
+# ~3. Set LEO_EVAL_WORKERS=1 to run them one by one.
+WORKERS = int(os.getenv("LEO_EVAL_WORKERS", "4"))
 
 
 def check(result: dict[str, Any], expected: dict[str, Any]) -> list[str]:
@@ -78,34 +85,38 @@ def run_case(case: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
 
 def main() -> int:
     cases = json.loads(CASES_FILE.read_text(encoding="utf-8"))
+    # pool.map returns results in the same order as `cases`, however the
+    # threads finish, so the table lines up with cases.json.
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        outcomes = list(pool.map(run_case, cases))
+
     rows: list[tuple[str, ...]] = []
     passed = 0
     tier_total = tier_ok = 0
     costs: list[float] = []
     times: list[int] = []
-
-    for i, case in enumerate(cases, start=1):
-        result, problems = run_case(case)
+    for i, (case, (result, problems)) in enumerate(zip(cases, outcomes), start=1):
         passed += not problems
         expected = case["expected"]
-        if "tier" in expected:
+        if case.get("kind") == "scored":
             tier_total += 1
             tier_ok += result.get("tier") == expected["tier"]
-        if "cost_usd" in result:
+        if "cost_usd" in result:  # validation errors never reach the model
             costs.append(result["cost_usd"])
             times.append(result["latency_ms"])
         got = result.get("tier") or ("error" if "error" in result else "?")
+        score = str(result.get("score", ""))
         rows.append((
-            str(i), case["input"]["company"], expected.get("tier", "error"), got,
-            f"{result.get('cost_usd', 0):.4f}", f"{result.get('latency_ms', 0) / 1000:.1f}",
+            str(i), case.get("kind", ""), case["input"]["company"], expected.get("tier", "error"),
+            got, score, f"{result.get('cost_usd', 0):.4f}", f"{result.get('latency_ms', 0) / 1000:.1f}",
             "PASS" if not problems else "FAIL",
         ))
         for p in problems:
             print(f"  case {i}: {p}")
 
     # Print an aligned table. f"{value:<{width}}" left-aligns to `width` chars.
-    headers = ("#", "company", "expected", "got", "cost $", "secs", "result")
-    widths = (3, 28, 8, 6, 7, 5, 6)
+    headers = ("#", "kind", "company", "expected", "got", "score", "cost $", "secs", "result")
+    widths = (3, 11, 24, 8, 5, 5, 7, 5, 6)
     print()
     print("  ".join(f"{h:<{w}}" for h, w in zip(headers, widths)))
     print("  ".join("-" * w for w in widths))
@@ -113,7 +124,7 @@ def main() -> int:
         print("  ".join(f"{shorten(v, w):<{w}}" for v, w in zip(row, widths)))
 
     total = len(cases)
-    print(f"\nPassed: {passed}/{total}   Tier accuracy: {tier_ok}/{tier_total}")
+    print(f"\nPassed: {passed}/{total}   Tier accuracy (scored cases): {tier_ok}/{tier_total}")
     if costs:
         print(f"Per lead: avg ${sum(costs) / len(costs):.4f}, avg {sum(times) / len(times) / 1000:.1f}s, max {max(times) / 1000:.1f}s")
     return 0 if passed == total else 1

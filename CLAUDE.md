@@ -17,8 +17,9 @@ This is a minimal Python template for AI agents. No frameworks: just the Anthrop
 - No secrets in code. Keys come from `.env` (gitignored). Add any new key to `.env.example` with an empty value.
 - Every agent run logs through `logger.log_run()`, exactly once per run.
 - Every new feature or tool gets at least one case in `evals/cases.json`.
-- Run `py -m evals.run` before committing. It exits non-zero if any case fails.
+- Run `py -m evals.run` and `py -m unittest` before committing. Both exit non-zero if anything fails.
 
 ## Commands (Windows: `python` isn't on PATH, use `py`)
 - Run the agent: `py agent.py "question"`
 - Run the evals: `py -m evals.run`
+- Run the tests: `py -m unittest -v` (stdlib unittest, finds everything in `tests/`). Free and offline except the Supabase tests, which create rows marked `LEO-TEST` and delete them; they skip if Supabase isn't in `.env`. Add `LEO_LIVE_TESTS=1` to also run one real lead through a live server (~$0.002).
