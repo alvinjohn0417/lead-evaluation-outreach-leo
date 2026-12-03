@@ -44,13 +44,20 @@ def make_record(**overrides: Any) -> dict[str, Any]:
         "draft_body": "Test body",
         "draft_source": "template",
         "stopped_reason": "complete",
+        # v2 fields, matching a cold lead the agent chose to disqualify.
+        "next_action": "disqualify",
+        "next_action_reason": "test",
+        "self_review": None,
     }
     record.update(overrides)
     return record
 
 
 def delete_lead(lead_id: str) -> None:
-    """Remove a test row. Raises if Supabase refuses, so a failed cleanup is visible."""
+    """Remove a test row. Raises if Supabase refuses, so a failed cleanup is visible.
+
+    The lead's outbox rows go with it: outbox.lead_id is `on delete cascade`.
+    """
     resp = httpx.delete(
         os.environ["SUPABASE_URL"].rstrip("/") + "/rest/v1/leads",
         params={"id": f"eq.{lead_id}"},
