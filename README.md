@@ -229,7 +229,7 @@ Tier accuracy was 15/15 from the first run. The four tuning rounds fixed other t
 | 3 | 20/21 | 15/15 | The model gave an out-of-range `uses_finding` twice | The draft tool's schema lists only the valid numbers (`enum`); code still checks it |
 | 4 | 21/21 | 15/15 | — | — |
 
-**Tests** (`py -m unittest -v`, 124 tests) cover saving, approval, the API, the next-action rules, self-review, the post-approval step and follow-ups, with a scripted fake model instead of real calls; see [Setup](#setup).
+**Tests** (`py -m unittest -v`, 180 tests) cover saving, approval, the API, the next-action rules, self-review, the post-approval step and follow-ups, with a scripted fake model instead of real calls; see [Setup](#setup).
 
 ## What self-review caught
 
