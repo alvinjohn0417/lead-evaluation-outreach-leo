@@ -35,16 +35,68 @@ create table if not exists public.leads (
     stopped_reason text not null default 'complete'
                    check (stopped_reason in ('complete', 'tool_limit', 'time_limit', 'error')),
 
+    -- 'closed' (v2): followup.py ended the conversation (no reply, or not a fit).
     status         text not null default 'pending_approval'
-                   check (status in ('pending_approval', 'approved', 'rejected')),
-    approved_at    timestamptz
+                   check (status in ('pending_approval', 'approved', 'rejected', 'closed')),
+    approved_at    timestamptz,
+
+    -- v2. What the agent decided after research. research_more is never
+    -- final (the agent researches again, then decides), so it isn't allowed.
+    next_action        text
+                       check (next_action in ('draft_reply', 'ask_clarifying_question', 'disqualify')),
+    next_action_reason text,
+    -- The draft's self-review: {issues: [...], revised: bool} or {skipped: "time"}.
+    self_review        jsonb,
+    -- Set by the post-approval step when the first email goes to the outbox.
+    last_contacted_at  timestamptz,
+    -- When followup.py should look at this lead next. Empty = never.
+    follow_up_at       timestamptz,
+    -- The cap of 2 follow-ups, enforced in code and again here.
+    follow_up_count    smallint not null default 0 check (follow_up_count between 0 and 2),
+    -- Set by `py approve.py <id> --replied`. A lead that replied gets no follow-ups.
+    replied_at         timestamptz,
+    closed_reason      text
 );
 
 -- Speeds up the common query "leads waiting for approval, newest first".
 create index if not exists leads_status_created_idx
     on public.leads (status, created_at desc);
 
+-- Speeds up followup.py's "approved, no reply, follow_up_at has passed".
+create index if not exists leads_followup_due_idx
+    on public.leads (follow_up_at)
+    where status = 'approved' and replied_at is null;
+
 -- Row Level Security (RLS): with RLS on and no policies, the public
 -- publishable/anon key can't read or write this table at all. Only the secret
 -- key, which bypasses RLS, can. Same setup as agent_runs.
 alter table public.leads enable row level security;
+
+-- v2. The simulated outbox: one row per email L.E.O. would send. Nothing
+-- sends real email; a 'sent' row is the record that it "went out".
+-- An existing v1 database gets the same changes from sql/v2.sql.
+create table if not exists public.outbox (
+    id          uuid primary key default gen_random_uuid(),
+    created_at  timestamptz not null default now(),
+    -- on delete cascade: deleting a lead (only the tests do that) removes its emails too.
+    lead_id     uuid not null references public.leads(id) on delete cascade,
+    -- 0 = the first reply, 1 and 2 = follow-ups.
+    sequence    smallint not null check (sequence between 0 and 2),
+    to_email    text not null,
+    subject     text not null,
+    body        text not null,
+    status      text not null default 'pending_approval'
+                check (status in ('pending_approval', 'sent', 'rejected')),
+    approved_at timestamptz,
+    sent_at     timestamptz,
+    -- One email per lead and sequence number, so re-running a step can never
+    -- "send" the same email twice.
+    unique (lead_id, sequence),
+    -- A row can only be 'sent' if a human approved it, and records when.
+    check (status <> 'sent' or (approved_at is not null and sent_at is not null))
+);
+
+create index if not exists outbox_status_created_idx
+    on public.outbox (status, created_at desc);
+
+alter table public.outbox enable row level security;

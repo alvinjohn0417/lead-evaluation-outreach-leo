@@ -1,4 +1,4 @@
-"""Read and write the Supabase `leads` table (see sql/leads.sql).
+"""Read and write the Supabase `leads` and `outbox` tables (see sql/leads.sql).
 
 Same httpx + PostgREST pattern as logger.py, with one difference: these
 functions RAISE on failure. A lost log line is a shame; a lost lead is a
@@ -18,7 +18,8 @@ from logger import auth_headers
 
 load_dotenv()
 
-TABLE = "leads"
+LEADS = "leads"
+OUTBOX = "outbox"
 TIMEOUT_S = 10
 
 # The columns save_lead writes. Anything else in the record is left out, so
@@ -29,6 +30,7 @@ SAVED_COLUMNS = (
     "name", "email", "company", "website", "message",
     "research", "criteria", "score", "tier",
     "draft_subject", "draft_body", "draft_source", "stopped_reason",
+    "next_action", "next_action_reason", "self_review",  # v2
 )
 
 
@@ -63,26 +65,143 @@ def set_status(lead_id: str, status: str, approved_at: str | None = None) -> boo
     """
     if status not in ("approved", "rejected"):
         raise ValueError(f"Unknown status: {status}")
+    return _update_lead(lead_id, {"status": "eq.pending_approval"}, {"status": status, "approved_at": approved_at})
+
+
+# --- v2: after approval ---------------------------------------------------------
+# Every update below names the state it expects the lead to be in (e.g. still
+# approved, no reply yet). If the lead moved on in the meantime, nothing
+# matches and the function returns False instead of overwriting newer facts.
+
+def mark_contacted(lead_id: str, at: str) -> bool:
+    """Record when we last emailed an approved lead."""
+    return _update_lead(lead_id, {"status": "eq.approved"}, {"last_contacted_at": at})
+
+
+def set_follow_up(lead_id: str, at: str | None) -> bool:
+    """Set (or clear, with None) when followup.py next looks at this lead.
+    Only for approved leads that haven't replied: there's nothing to follow up
+    on a lead that answered or was closed."""
+    return _update_lead(
+        lead_id, {"status": "eq.approved", "replied_at": "is.null"}, {"follow_up_at": at}
+    )
+
+
+def count_follow_up(lead_id: str, expected_count: int, next_at: str | None) -> bool:
+    """Add 1 to follow_up_count and set the next follow_up_at, but only if the
+    count is still `expected_count`. Two followup.py runs at once can't both
+    count the same follow-up; the second one gets False. The database's own
+    check (0-2) refuses a third even if the code had a bug."""
+    return _update_lead(
+        lead_id,
+        {"status": "eq.approved", "replied_at": "is.null", "follow_up_count": f"eq.{int(expected_count)}"},
+        {"follow_up_count": int(expected_count) + 1, "follow_up_at": next_at},
+    )
+
+
+def close_lead(lead_id: str, reason: str) -> bool:
+    """End the conversation with an approved lead: no more follow-ups."""
+    return _update_lead(
+        lead_id, {"status": "eq.approved"},
+        {"status": "closed", "closed_reason": reason, "follow_up_at": None},
+    )
+
+
+def record_reply(lead_id: str, at: str) -> bool:
+    """The lead answered (set by a human with approve.py --replied). Stops
+    follow-ups. Works on approved or closed leads, once."""
+    return _update_lead(
+        lead_id, {"status": "in.(approved,closed)", "replied_at": "is.null"},
+        {"replied_at": at, "follow_up_at": None},
+    )
+
+
+def list_due_followups(now: str) -> list[dict[str, Any]]:
+    """Approved leads with no reply whose follow_up_at is at or before `now`,
+    oldest first. `now` is an ISO timestamp, passed in so tests can pick it."""
+    return _request("GET", params={
+        "status": "eq.approved",
+        "replied_at": "is.null",
+        "follow_up_at": f"lte.{now}",
+        "order": "follow_up_at.asc",
+        "select": "*",
+    })
+
+
+# --- v2: the outbox (simulated send) ---------------------------------------------
+
+def insert_outbox(row: dict[str, Any]) -> str | None:
+    """Add one email to the outbox. Returns its id, or None if this lead
+    already has an email with that sequence number.
+
+    on_conflict + ignore-duplicates turns a repeat insert into a no-op instead
+    of an error, so a step that crashed halfway can simply be run again.
+    """
+    keys = ("lead_id", "sequence", "to_email", "subject", "body", "status", "approved_at", "sent_at")
+    clean = {k: row[k] for k in keys if k in row}
+    _check_id(str(clean.get("lead_id", "")))
+    rows = _request(
+        "POST", params={"on_conflict": "lead_id,sequence", "select": "id"}, json=clean,
+        prefer="return=representation,resolution=ignore-duplicates", table=OUTBOX,
+    )
+    return rows[0]["id"] if rows else None
+
+
+def get_outbox(outbox_id: str) -> dict[str, Any] | None:
+    """Return the outbox row with this id, or None."""
+    rows = _request("GET", params={"id": f"eq.{_check_id(outbox_id, 'outbox id')}", "select": "*"}, table=OUTBOX)
+    return rows[0] if rows else None
+
+
+def list_outbox(lead_id: str) -> list[dict[str, Any]]:
+    """All emails for one lead, in the order they were (or would be) sent."""
+    return _request(
+        "GET", params={"lead_id": f"eq.{_check_id(lead_id)}", "order": "sequence.asc", "select": "*"},
+        table=OUTBOX,
+    )
+
+
+def decide_outbox(outbox_id: str, status: str, at: str) -> bool:
+    """A human approves ('sent') or rejects a pending outbox email. Returns
+    False if it wasn't pending. Same atomic filter as set_status."""
+    if status not in ("sent", "rejected"):
+        raise ValueError(f"Unknown outbox status: {status}")
+    changes: dict[str, Any] = {"status": status}
+    if status == "sent":
+        # Simulated send: approval and "sending" happen at the same moment.
+        changes.update(approved_at=at, sent_at=at)
     rows = _request(
         "PATCH",
-        params={"id": f"eq.{_check_id(lead_id)}", "status": "eq.pending_approval", "select": "id"},
-        json={"status": status, "approved_at": approved_at},
-        prefer="return=representation",
+        params={"id": f"eq.{_check_id(outbox_id, 'outbox id')}", "status": "eq.pending_approval", "select": "id"},
+        json=changes, prefer="return=representation", table=OUTBOX,
     )
     return bool(rows)
 
 
-def _check_id(lead_id: str) -> str:
+# --- Helpers -----------------------------------------------------------------------
+
+def _update_lead(lead_id: str, expect: dict[str, str], changes: dict[str, Any]) -> bool:
+    """PATCH one lead, only if it matches the `expect` filters. True if it did."""
+    rows = _request(
+        "PATCH",
+        params={"id": f"eq.{_check_id(lead_id)}", **expect, "select": "id"},
+        json=changes, prefer="return=representation",
+    )
+    return bool(rows)
+
+
+def _check_id(value: str, label: str = "lead id") -> str:
     """Only real UUIDs go into a query, so a typo (or a crafted string like
     'x&status=eq.approved') can't change the filter."""
     try:
-        return str(uuid.UUID(lead_id))
+        return str(uuid.UUID(value))
     except ValueError as e:
-        raise DbError(f"Not a valid lead id: {lead_id!r}") from e
+        raise DbError(f"Not a valid {label}: {value!r}") from e
 
 
 def _request(
-    method: str, params: dict[str, str], json: Any = None, prefer: str | None = None
+    method: str, params: dict[str, str], json: Any = None, prefer: str | None = None,
+    table: str = LEADS,
 ) -> list[dict[str, Any]]:
     """One PostgREST call. Returns the JSON rows; raises DbError on failure."""
     url = os.getenv("SUPABASE_URL")
@@ -94,7 +213,7 @@ def _request(
         headers["Prefer"] = prefer
     try:
         resp = httpx.request(
-            method, f"{url.rstrip('/')}/rest/v1/{TABLE}",
+            method, f"{url.rstrip('/')}/rest/v1/{table}",
             params=params, json=json, headers=headers, timeout=TIMEOUT_S,
         )
         resp.raise_for_status()
