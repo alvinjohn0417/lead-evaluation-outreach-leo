@@ -72,9 +72,11 @@ create index if not exists leads_followup_due_idx
 -- key, which bypasses RLS, can. Same setup as agent_runs.
 alter table public.leads enable row level security;
 
--- v2. The simulated outbox: one row per email L.E.O. would send. Nothing
--- sends real email; a 'sent' row is the record that it "went out".
--- An existing v1 database gets the same changes from sql/v2.sql.
+-- v2/v3. The outbox: one row per email L.E.O. sends. With SEND_MODE=n8n,
+-- approval marks a row 'approved' and n8n's confirmation after Gmail sends it
+-- marks it 'sent' (sent_to = where it really went). With SEND_MODE=simulate
+-- nothing is emailed and approval marks it 'sent' at once.
+-- An existing database gets the same changes from sql/v2.sql and sql/v3.sql.
 create table if not exists public.outbox (
     id          uuid primary key default gen_random_uuid(),
     created_at  timestamptz not null default now(),
@@ -86,14 +88,20 @@ create table if not exists public.outbox (
     subject     text not null,
     body        text not null,
     status      text not null default 'pending_approval'
-                check (status in ('pending_approval', 'sent', 'rejected')),
+                constraint outbox_status_check
+                check (status in ('pending_approval', 'approved', 'sent', 'rejected')),
     approved_at timestamptz,
     sent_at     timestamptz,
+    -- v3: the address n8n really sent to (your inbox while testing).
+    -- Empty on a 'sent' row = a simulated send.
+    sent_to     text,
     -- One email per lead and sequence number, so re-running a step can never
     -- "send" the same email twice.
     unique (lead_id, sequence),
     -- A row can only be 'sent' if a human approved it, and records when.
-    check (status <> 'sent' or (approved_at is not null and sent_at is not null))
+    check (status <> 'sent' or (approved_at is not null and sent_at is not null)),
+    -- v3: an 'approved' row (handed to n8n, not yet confirmed) records when.
+    constraint outbox_approved_check check (status <> 'approved' or approved_at is not null)
 );
 
 create index if not exists outbox_status_created_idx
