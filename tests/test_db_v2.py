@@ -16,7 +16,7 @@ import httpx
 
 from db import (
     DbError, close_lead, count_follow_up, decide_outbox, get_lead, get_outbox, insert_outbox,
-    list_due_followups, list_outbox, mark_contacted, record_reply, save_lead, set_follow_up,
+    list_due_followups, list_outbox, list_pending_outbox, mark_contacted, record_reply, save_lead, set_follow_up,
     set_status,
 )
 from tests.support import delete_lead, make_record, supabase_configured
@@ -191,6 +191,17 @@ class DbV2Test(unittest.TestCase):
         assert row is not None
         self.assertEqual((row["status"], row["sent_at"]), ("rejected", None))
         self.assertFalse(decide_outbox(reject_id, "sent", iso(NOW)))
+
+    def test_list_pending_outbox(self) -> None:
+        lead_id = self.new_lead()
+        first = insert_outbox(self.outbox_row(lead_id, sequence=1))
+        second = insert_outbox(self.outbox_row(lead_id, sequence=2))
+        assert first and second
+        ours = [o["id"] for o in list_pending_outbox() if o["lead_id"] == lead_id]
+        self.assertEqual(ours, [first, second])  # oldest first
+        decide_outbox(first, "sent", iso(NOW))
+        ours = [o["id"] for o in list_pending_outbox() if o["lead_id"] == lead_id]
+        self.assertEqual(ours, [second])
 
     def test_bad_ids_raise_before_any_query(self) -> None:
         for call in (

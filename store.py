@@ -1,4 +1,4 @@
-"""The database functions the post-approval and follow-up agents use, as one
+"""The database functions the agents and the approval decisions use, as one
 swappable bundle.
 
 `db_store()` is the real thing (Supabase, via db.py). `memory_store()` keeps
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import db
@@ -33,6 +33,12 @@ class Store:
     list_due_followups: Callable[[str], list[dict[str, Any]]]
     count_follow_up: Callable[[str, int, str | None], bool]
     close_lead: Callable[[str, str], bool]
+    # v3: used by decisions.py (human approvals from the CLI or the API):
+    set_status: Callable[[str, str, str | None], bool]
+    record_reply: Callable[[str, str], bool]
+    get_outbox: Callable[[str], dict[str, Any] | None]
+    decide_outbox: Callable[[str, str, str], bool]
+    list_pending_outbox: Callable[[], list[dict[str, Any]]]
 
 
 def db_store() -> Store:
@@ -45,6 +51,11 @@ def db_store() -> Store:
         list_due_followups=db.list_due_followups,
         count_follow_up=db.count_follow_up,
         close_lead=db.close_lead,
+        set_status=db.set_status,
+        record_reply=db.record_reply,
+        get_outbox=db.get_outbox,
+        decide_outbox=db.decide_outbox,
+        list_pending_outbox=db.list_pending_outbox,
     )
 
 
@@ -70,7 +81,8 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
             raise DbError("a sent outbox row needs approved_at and sent_at")
         if any(o["lead_id"] == row["lead_id"] and o["sequence"] == row["sequence"] for o in outbox):
             return None  # like on_conflict ignore-duplicates
-        new = {"id": str(uuid.uuid4()), "status": "pending_approval", "approved_at": None, "sent_at": None, **row}
+        new = {"id": str(uuid.uuid4()), "created_at": datetime.now(timezone.utc).isoformat(),
+               "status": "pending_approval", "approved_at": None, "sent_at": None, **row}
         outbox.append(new)
         return new["id"]
 
@@ -118,5 +130,47 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
         row.update(status="closed", closed_reason=reason, follow_up_at=None)
         return True
 
-    return Store(get_lead, list_outbox, insert_outbox, mark_contacted, set_follow_up,
-                 list_due_followups, count_follow_up, close_lead)
+    def set_status(lead_id: str, status: str, approved_at: str | None = None) -> bool:
+        if status not in ("approved", "rejected"):
+            raise ValueError(f"Unknown status: {status}")
+        row = rows.get(lead_id)
+        if not row or row.get("status") != "pending_approval":
+            return False
+        row.update(status=status, approved_at=approved_at)
+        return True
+
+    def record_reply(lead_id: str, at: str) -> bool:
+        row = rows.get(lead_id)
+        if not row or row.get("status") not in ("approved", "closed") or row.get("replied_at"):
+            return False
+        row.update(replied_at=at, follow_up_at=None)
+        return True
+
+    def get_outbox(outbox_id: str) -> dict[str, Any] | None:
+        row = next((o for o in outbox if o["id"] == outbox_id), None)
+        return dict(row) if row else None
+
+    def decide_outbox(outbox_id: str, status: str, at: str) -> bool:
+        if status not in ("sent", "rejected"):
+            raise ValueError(f"Unknown outbox status: {status}")
+        row = next((o for o in outbox if o["id"] == outbox_id), None)
+        if not row or row["status"] != "pending_approval":
+            return False
+        row["status"] = status
+        if status == "sent":
+            row.update(approved_at=at, sent_at=at)
+        return True
+
+    def list_pending_outbox() -> list[dict[str, Any]]:
+        pending = [dict(o) for o in outbox if o["status"] == "pending_approval"]
+        return sorted(pending, key=lambda o: o["created_at"])
+
+    # Keywords, not positions: with 13 fields, a wrong order would be an easy
+    # and silent mistake.
+    return Store(
+        get_lead=get_lead, list_outbox=list_outbox, insert_outbox=insert_outbox,
+        mark_contacted=mark_contacted, set_follow_up=set_follow_up,
+        list_due_followups=list_due_followups, count_follow_up=count_follow_up, close_lead=close_lead,
+        set_status=set_status, record_reply=record_reply, get_outbox=get_outbox,
+        decide_outbox=decide_outbox, list_pending_outbox=list_pending_outbox,
+    )

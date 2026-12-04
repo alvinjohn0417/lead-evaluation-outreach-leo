@@ -178,6 +178,15 @@ def decide_outbox(outbox_id: str, status: str, at: str) -> bool:
     return bool(rows)
 
 
+def list_pending_outbox() -> list[dict[str, Any]]:
+    """Every outbox email still waiting for a human, oldest first (v3: lets
+    n8n re-send an approval prompt that got lost)."""
+    return _request(
+        "GET", params={"status": "eq.pending_approval", "order": "created_at.asc", "select": "*"},
+        table=OUTBOX,
+    )
+
+
 # --- Helpers -----------------------------------------------------------------------
 
 def _update_lead(lead_id: str, expect: dict[str, str], changes: dict[str, Any]) -> bool:
