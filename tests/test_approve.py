@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import unittest
 from typing import Any, Callable
 from unittest import mock
@@ -30,6 +31,18 @@ def no_input(_prompt: str) -> str:
     raise EOFError  # what input() raises when there's no terminal
 
 
+SIMULATE = {"SEND_MODE": "simulate", "TEST_RECIPIENT": "", "LEO_ALLOW_REAL_SEND": ""}
+N8N_TEST = {"SEND_MODE": "n8n", "TEST_RECIPIENT": "me@example.com", "LEO_ALLOW_REAL_SEND": ""}
+N8N_UNSAFE = {"SEND_MODE": "n8n", "TEST_RECIPIENT": "", "LEO_ALLOW_REAL_SEND": ""}
+
+
+def pin_send_settings(test: unittest.TestCase, values: dict[str, str]) -> None:
+    """The tests choose the send settings, whatever is in .env."""
+    patcher = mock.patch.dict(os.environ, values)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 @unittest.skipUnless(supabase_configured(), "SUPABASE_URL / SUPABASE_KEY not set")
 class ApproveTest(unittest.TestCase):
     POST_APPROVAL_OK: dict[str, Any] = {
@@ -38,6 +51,7 @@ class ApproveTest(unittest.TestCase):
     }
 
     def setUp(self) -> None:
+        pin_send_settings(self, SIMULATE)
         self.lead_id = save_lead(make_record())
         patcher = mock.patch.object(approve, "run_post_approval", return_value=self.POST_APPROVAL_OK)
         self.post_approval = patcher.start()
@@ -92,9 +106,27 @@ class ApproveTest(unittest.TestCase):
     def test_approval_runs_the_post_approval_step(self) -> None:
         code, out = self.run_approve([self.lead_id, "--yes"])
         self.assertEqual(code, 0)
-        self.post_approval.assert_called_once_with(self.lead_id)
+        self.post_approval.assert_called_once_with(self.lead_id, outbox_status="sent")
         self.assertIn("recorded as sent", out)
         self.assertIn("Follow-up check: 2026-12-07 (3 days)", out)
+
+    def test_n8n_mode_leaves_the_email_for_n8n(self) -> None:
+        pin_send_settings(self, N8N_TEST)
+        self.post_approval.return_value = {**self.POST_APPROVAL_OK, "outbox_status": "approved"}
+        code, out = self.run_approve([self.lead_id, "--yes"])
+        self.assertEqual(code, 0, out)
+        self.post_approval.assert_called_once_with(self.lead_id, outbox_status="approved")
+        self.assertIn("waits for n8n", out)
+
+    def test_unsafe_send_settings_refuse_approval_but_not_rejection(self) -> None:
+        pin_send_settings(self, N8N_UNSAFE)
+        code, out = self.run_approve([self.lead_id, "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("LEO_ALLOW_REAL_SEND", out)
+        self.assertEqual(self.status(), ("pending_approval", False))  # refused before any change
+        code, _ = self.run_approve([self.lead_id, "--reject", "--yes"])
+        self.assertEqual(code, 0)
+        self.post_approval.assert_not_called()
 
     def test_no_post_approval_without_approval(self) -> None:
         self.run_approve([self.lead_id, "--reject", "--yes"])
@@ -146,6 +178,7 @@ class ApproveOutboxTest(unittest.TestCase):
     """py approve.py --outbox <id>: a human decides on a follow-up email."""
 
     def setUp(self) -> None:
+        pin_send_settings(self, SIMULATE)
         self.lead_id = save_lead(make_record(next_action="draft_reply", tier="hot", score=85))
         self.addCleanup(delete_lead, self.lead_id)
         set_status(self.lead_id, "approved", "2026-12-04T12:00:00+00:00")
@@ -190,6 +223,16 @@ class ApproveOutboxTest(unittest.TestCase):
             code, out = self.run_approve(argv)
             self.assertEqual(code, 1)
             self.assertIn("already sent", out)
+
+    def test_n8n_mode_marks_approved_not_sent(self) -> None:
+        pin_send_settings(self, N8N_TEST)
+        code, out = self.run_approve(["--outbox", self.email_id, "--yes"])
+        self.assertEqual(code, 0, out)
+        row = self.email()
+        self.assertEqual(row["status"], "approved")
+        self.assertIsNotNone(row["approved_at"])
+        self.assertIsNone(row["sent_at"])  # only n8n's confirmation sets it
+        self.assertIn("once n8n confirms", out)
 
     def test_reject(self) -> None:
         code, _ = self.run_approve(["--outbox", self.email_id, "--reject", "--yes"])

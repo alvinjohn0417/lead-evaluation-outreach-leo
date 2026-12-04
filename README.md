@@ -2,7 +2,9 @@
 
 L.E.O. researches inbound leads, scores how well they fit, decides what to do next (reply, ask a question or politely decline), drafts the email, reviews its own draft, and after a human approves it, handles the follow-ups. It's built for a freelancer or small agency. Nothing reaches a lead without a human approving that exact text.
 
-> **v2** (this branch) gives the model more decisions: the next action, a self-review of each draft, the step after approval and the follow-ups. Code still scores, checks every draft and enforces every limit. v1 is on `main`; the design is in [PLAN-v2.md](PLAN-v2.md) and the v2 section of [SPEC.md](SPEC.md).
+> **v3** (this branch) makes it live-ready. Every human decision happens in Telegram, through n8n: approving a lead, approving each follow-up, rejecting. Approved emails are sent by n8n's Gmail node, and during testing they all go to your own inbox. Setup: [docs/LIVE_SETUP.md](docs/LIVE_SETUP.md); the design: the v3 section of [SPEC.md](SPEC.md).
+>
+> **v2** gave the model more decisions: the next action, a self-review of each draft, the step after approval and the follow-ups. Code still scores, checks every draft and enforces every limit. The design is in [PLAN-v2.md](PLAN-v2.md).
 
 ## Problem
 
@@ -96,17 +98,18 @@ flowchart TD
     review --> checks["Code checks: words, links, finding<br/>(1 retry, else template)"]
     checks --> save[("Save as pending_approval")]
     template --> save
-    save --> approve{{"Human approves: approve.py"}}
+    save --> approve{{"Human approves: Telegram (n8n) or approve.py"}}
     approve --> outreach("outreach.py: outbox (approved text, code-filled),<br/>contact log, follow-up in 2-7 days")
-    outreach --> due["followup.py: due, no reply? (code)"]
+    outreach --> send["n8n Gmail sends it (SEND_MODE=n8n; TEST_RECIPIENT while testing),<br/>then POST /outbox/id/sent"]
+    send --> due["followup.py: due, no reply? (code)"]
     due -- "2 follow-ups already" --> closed["Close (code, no model call)"]
     due --> fdecide("choose_followup: send / wait / close")
     fdecide -- wait --> due
     fdecide -- close --> closed
     fdecide -- send --> fcheck["check_followup (code)"]
-    fcheck --> fapprove{{"Human approves: approve.py --outbox"}}
-    fapprove --> due
-    replied["approve.py --replied"] -. stops follow-ups .-> due
+    fcheck --> fapprove{{"Human approves: Telegram (n8n) or approve.py --outbox"}}
+    fapprove --> send
+    replied["POST /leads/id/replied or approve.py --replied"] -. stops follow-ups .-> due
 ```
 
 ## How it works
@@ -127,11 +130,31 @@ One lead, step by step:
 6. **Draft** (`drafting.py`): `draft_reply` gets a reply suggesting a call, `ask_clarifying_question` gets one question, and `disqualify` gets the polite fixed template (no model call). A model draft that mentions one specific finding (`uses_finding`), or something from their message if nothing was found (`uses_finding = -1`). Code checks it: at most 120 words, no links or email addresses, and a valid `uses_finding`. If a check fails, the model gets one retry with the problems listed, then the lead falls back to a template. The draft never mentions budgets or timelines. The sign-off comes from `LEO_SENDER_NAME` in code.
 7. **Self-review** (v2): every model draft that passed the checks gets one critique-and-revise call against the same rule list the writer saw. A revision must pass the code checks too, or the original is kept. What it found is saved in `leads.self_review`. It's skipped (and logged) if fewer than 8 seconds of the 60-second budget remain.
 8. **Save** (`db.py`, Supabase): one row in `leads` with status `pending_approval`. Then `log_run` writes one row to `agent_runs` (tokens, cost, latency, every tool call). It runs in a `finally` block, so every run is logged exactly once, even when one fails.
-9. **Approve** (`approve.py`): a human reads the research, the criteria, the next action and the draft, then answers y/N. Only a lead still in `pending_approval` can change, so approving twice, or approving a rejected lead, is refused.
+9. **Approve** (v3: Telegram, or `approve.py`): `POST /leads` returns the approval summary, including `telegram_text`, and n8n posts it to Telegram with Approve / Reject buttons. In the terminal, `approve.py` shows the research, the criteria, the next action and the draft, then asks y/N. Both use the same rules (`decisions.py`): only a lead still in `pending_approval` can change, so approving twice, or approving a rejected lead, is refused (a 409 from the API).
 10. **After approval** (v2, `outreach.py`, logged as `leo-outreach`): the model calls `write_outbox`, `log_contact` and `set_follow_up`. `write_outbox` takes no arguments: code copies the approved subject, body and the form's address, so neither the model nor injected text can change what goes out, or where. The follow-up delay is clamped to 2–7 days, and a disqualified lead gets none. Any tool the model skips runs with defaults. If the step fails, the lead stays approved and `py outreach.py <id>` retries it; the outbox allows one email per lead and sequence number, so a retry never "sends" twice.
-11. **Follow-ups** (v2, `followup.py`, logged as `leo-followup`, run by hand): for each approved lead with no reply whose follow-up date has passed, the model chooses `send`, `wait` (1–14 days) or `close`. A follow-up email must pass `check_followup` (80 words, no links, addresses, prices or timelines; one retry, else wait 2 days) and goes into the outbox as `pending_approval`; only `py approve.py --outbox <id>` makes it `sent`. Code closes the lead after 2 follow-ups without a model call, and the database refuses a third. `py approve.py <id> --replied` records a reply and stops follow-ups.
+11. **Follow-ups** (v2, `followup.py`, logged as `leo-followup`; v3: n8n runs it daily through `POST /followups/run`): for each approved lead with no reply whose follow-up date has passed, the model chooses `send`, `wait` (1–14 days) or `close`. A follow-up email must pass `check_followup` (80 words, no links, addresses, prices or timelines; one retry, else wait 2 days) and goes into the outbox as `pending_approval`. Only a human approval, in Telegram or with `py approve.py --outbox <id>`, lets it go out. Code closes the lead after 2 follow-ups without a model call, and the database refuses a third. `POST /leads/{id}/replied` (or `py approve.py <id> --replied`) records a reply and stops follow-ups.
+12. **Send** (v3, `sending.py`): approving returns the exact email (`to`, `subject`, `body`), built only from the stored outbox row, and n8n's Gmail node sends it.
+    - With `SEND_MODE=n8n` the row is `approved` until n8n confirms with `POST /outbox/{id}/sent`. A failed send stays visible under `awaiting_send` and blocks follow-ups for that lead.
+    - `TEST_RECIPIENT` sends everything to your own inbox, with the lead's address in the subject.
+    - `SEND_MODE=n8n` without it is refused unless `LEO_ALLOW_REAL_SEND=1`.
+    - With `SEND_MODE=simulate` (the default) nothing is emailed: the outbox row is the record.
 
-The send itself is simulated: an outbox row with status `sent` is the record, and you copy the text into your email client.
+## Approval API (v3)
+
+Every endpoint except `/health` needs `X-API-Key`. Deciding twice is a **409** and never returns the email again, so n8n can't send it twice. An unknown id is a 404, a database failure a 502, and unsafe send settings a 503, before anything changes.
+
+| Endpoint | Returns |
+|---|---|
+| `POST /leads` | the approval summary: company, tier, score, next action and reason, the draft, `telegram_text` |
+| `GET /leads/{id}` | the same, plus follow-up state |
+| `POST /leads/{id}/approve` | `{status, email: {to, subject, body, send, …}, follow_up_at}` |
+| `POST /leads/{id}/reject` · `/replied` | the new status / `replied_at` |
+| `POST /followups/run` | `{due, actions, pending: [drafts to approve], errors}` |
+| `GET /outbox/pending` | `{pending_approval: […], awaiting_send: […]}` |
+| `POST /outbox/{id}/approve` · `/reject` | as for leads, for one follow-up |
+| `POST /outbox/{id}/sent` | body `{"sent_to": …}`; only an `approved` email, once |
+
+The n8n workflows that use them are in `n8n/`: `leo-intake.json` (form → Telegram → Gmail) and `leo-followups.json` (daily follow-ups).
 
 ## Evals
 
@@ -206,7 +229,7 @@ Tier accuracy was 15/15 from the first run. The four tuning rounds fixed other t
 | 3 | 20/21 | 15/15 | The model gave an out-of-range `uses_finding` twice | The draft tool's schema lists only the valid numbers (`enum`); code still checks it |
 | 4 | 21/21 | 15/15 | — | — |
 
-**Tests** (`py -m unittest -v`, 124 tests) cover saving, approval, the API, the next-action rules, self-review, the post-approval step and follow-ups, with a scripted fake model instead of real calls; see [Setup](#setup).
+**Tests** (`py -m unittest -v`, 180 tests) cover saving, approval, the API, the next-action rules, self-review, the post-approval step and follow-ups, with a scripted fake model instead of real calls; see [Setup](#setup).
 
 ## What self-review caught
 
@@ -260,6 +283,7 @@ where agent_name = 'leo'
   The eval injection cases keep their expected tier, and the model reports the attempt in its summary.
 - **Human approval, always.** Every lead is saved as `pending_approval`, and `approve.py` asks y/N, where anything but "y" means no. The status change is a single conditional update (`where status = 'pending_approval'`), so a lead can't be approved twice or flip from rejected, even with two people at once. With a human in the loop, the worst a successful injection can do is bias one draft, which a person then reads.
 - **v2: the agent acts alone, except at the door.** The model decides the next action, revises its own drafts, sets follow-up timing and chooses send/wait/close, because all of these are reversible or reviewed later. The one irreversible action, an email reaching the lead, always needs a human approving that exact text (`approve.py`, `approve.py --outbox`). Every model decision has a code limit beside it: the tier limits the actions, the code checks every draft, the follow-up delay is clamped, the follow-up cap is enforced in code and in the database, and `write_outbox` has no parameters, so the model can't change the text or the recipient.
+- **v3: one set of rules, two front ends, and "sent" means sent.** The approval rules moved out of `approve.py` into `decisions.py`, which the API and the terminal both call, so a guardrail can't hold in one and be missing in the other. The server tests run those real rules against an in-memory store that follows the database's constraints, so a 409 in a test is the real check refusing, not a mock. With n8n sending, approval marks an email `approved`; only n8n's confirmation after Gmail succeeds marks it `sent`, so a failed send never looks like a sent one. And because an unset `TEST_RECIPIENT` would quietly mean "email real leads", that combination is refused unless `LEO_ALLOW_REAL_SEND=1` says so on purpose.
 - **v2: every update names the state it expects.** For example, "add 1 to `follow_up_count` only if it's still 1" or "mark sent only if still pending". Two runs at once, or a reply recorded mid-run, make the second update match nothing instead of overwriting newer facts. The outbox's `unique (lead_id, sequence)` makes every step safe to re-run.
 - **v2: the same tools for the whole conversation.** Narrowing `choose_next_action`'s options mid-conversation made the API reject the model's earlier thinking blocks (a 400 that the fallback had hidden). The tool list now stays fixed, and code checks the choice instead.
 - **Tavily for search.** Its free tier renews monthly without a card, and it returns snippets already cleaned for LLMs, so fewer page fetches are needed. A basic search costs 1 credit. Serper is about 8× cheaper per query at volume and is the fallback; `search.py` hides the provider behind `web_search()`, so switching changes one file. I didn't use Anthropic's server-side web search tool, because it would put provider-specific code outside `llm.py`.
@@ -272,19 +296,22 @@ where agent_name = 'leo'
 - **DNS rebinding gap.** `fetch.py` resolves the host and refuses private IPs, but httpx resolves it again when connecting. A hostile DNS server could answer with a public IP for the check and a private one for the request. Closing this needs connecting to the already-checked IP (pinning).
 - **Synchronous endpoint.** `POST /leads` waits for the whole run (about 10 s, up to 60 s). Callers need a long timeout, and each request ties up a worker thread.
 - **English only.** Prompts, criteria and drafts assume English leads.
-- **No email sending.** The outbox is a record: you still copy approved emails into your email client, and replies are recorded by hand with `approve.py <id> --replied`. Nothing reads an inbox, so a bounce isn't noticed.
+- **Replies and bounces aren't detected.** n8n sends through Gmail (v3), but nothing reads the inbox: a reply is recorded by hand with `POST /leads/{id}/replied` (or `approve.py <id> --replied`), and a bounce isn't noticed.
+- **The quick-tunnel URL changes on every restart.** n8n must then be restarted with the new `WEBHOOK_URL`, and approval prompts sent before that may not resume; a named Cloudflare tunnel fixes it. n8n and L.E.O. also only run while this machine is on.
+- **The v3 n8n workflows are hand-built.** They import into n8n 2.35 and passed one live run each (2026-12-04) against real Telegram and Gmail credentials, sending only to the test inbox; [docs/LIVE_SETUP.md](docs/LIVE_SETUP.md) has the smoke test and its results. They haven't yet handled real leads.
+- **Deliverability is untested.** Emails go out from a new Gmail account, and the first test email landed in spam.
+- **Follow-up prompts come one at a time.** n8n's send-and-wait only handles one item, so with several drafts the next Telegram prompt appears after you decide on the previous one.
 - **Tartine Bakery is a flaky case.** In every v2 run where it got `draft_reply` (8 runs in `agent_runs`), the first draft set `uses_finding` to -1 even though research found 2–4 facts, and code rejected it. Once the retry repeated the mistake and the lead fell back to the template, failing the eval. The retry feedback now says what to do ("mention one of them and set uses_finding to its number"), and the two runs since then recovered on the retry. The first draft still gets it wrong every time, so a lead like this costs an extra model call, and a template fallback is still possible. In one earlier v2 run the agent also disqualified Tartine, a hot lead. 34/34 is one run, not a guarantee.
-- **Follow-ups run by hand.** `py followup.py` isn't scheduled yet.
 - **Research quality depends on the web.** Companies that share a name are only told apart by the prompt ("use only results that clearly match"), and small businesses with little online presence get `nothing_found`, which lowers their score.
 
 ## Future improvements
 
 - **Test on real, anonymized leads** to measure real-world tier accuracy, not just consistency.
 - **202 + background job:** `POST /leads` returns `202 Accepted` with a lead id right away and runs the agent in a job queue; the caller polls or gets a webhook.
-- **Schedule follow-ups:** an n8n Schedule trigger that runs `py followup.py` daily.
-- **Real sending and reply detection:** send approved outbox rows through an email API, and set `replied_at` from the inbox.
+- **Reply detection:** a Gmail trigger in n8n that calls `POST /leads/{id}/replied` when a lead answers.
+- **A stable tunnel:** a named Cloudflare tunnel or an ngrok static domain, so `WEBHOOK_URL` and pending approvals survive restarts (or host n8n in the cloud).
+- **Deliverability:** send from your own domain with SPF and DKIM set up, and warm the new sender up gradually, so emails land in the inbox instead of spam.
 - **CRM push:** send approved leads to GoHighLevel or another CRM.
-- **Telegram approval:** send each pending lead to Telegram with Approve/Reject buttons instead of the CLI.
 - Close the DNS rebinding gap by pinning the resolved IP.
 
 ## Setup
@@ -300,7 +327,7 @@ cp .env.example .env            # then fill in the values
 
 `.env` needs `ANTHROPIC_API_KEY`, `SUPABASE_URL`, `SUPABASE_KEY` (the secret key), `TAVILY_API_KEY`, `LEO_API_KEY` (any long random string, for the API), and `LEO_SENDER_NAME` / `LEO_SENDER_OFFER` (the sign-off and the one line that describes your services). `.env.example` explains each one.
 
-1. **Database:** in Supabase, open the SQL Editor and run `sql/agent_runs.sql`, then `sql/leads.sql`. To upgrade a v1 database instead, run `sql/v2.sql` (safe to re-run).
+1. **Database:** in Supabase, open the SQL Editor and run `sql/agent_runs.sql`, then `sql/leads.sql`. To upgrade an older database instead, run `sql/v2.sql` (from v1) and then `sql/v3.sql` (from v2). Both are safe to re-run.
 2. **Run one lead:** `py agent.py leads/sample.json`. This saves a `pending_approval` row; add `LEO_DRY_RUN=1` to skip saving.
 3. **Approve it:** `py approve.py <lead_id>` (or `--reject`). Approving also records the email in the outbox and schedules a follow-up check. If that part fails, retry it with `py outreach.py <lead_id>`.
 4. **Follow-ups:**
@@ -310,11 +337,12 @@ cp .env.example .env            # then fill in the values
    py approve.py --outbox <id>        # approve a drafted follow-up (marks it sent); --reject to refuse
    py approve.py <lead_id> --replied  # the lead answered: stop following up
    ```
-5. **Run the API:** `py -m uvicorn server:app --port 8000`, then
+5. **Run the API:** `py -m uvicorn server:app --host 127.0.0.1 --port 8000`, then
    ```bash
    curl -X POST localhost:8000/leads -H "X-API-Key: $LEO_API_KEY" \
         -H "Content-Type: application/json" -d @leads/sample.json
    ```
-   This returns `201 {lead_id, score, tier, next_action, status, stopped_reason}`; 401 without the key, 422 for bad input, 502 if saving fails.
-6. **Evals:** `py -m evals.run` (about 3 minutes, about $0.06; exits 1 if any case fails).
-7. **Tests:** `py -m unittest -v`. These are free: no model calls (a scripted fake model stands in), and Supabase tests create rows marked `LEO-TEST` and delete them (they skip if Supabase isn't configured). Add `LEO_LIVE_TESTS=1` to also send one real lead through a live server (about $0.002).
+   This returns `201` with the approval summary (see [Approval API](#approval-api-v3)); 401 without the key, 422 for bad input, 502 if saving fails.
+6. **Telegram, n8n and Gmail (v3):** set `SEND_MODE`, `TEST_RECIPIENT` and `LEO_ALLOW_REAL_SEND` in `.env`, then follow [docs/LIVE_SETUP.md](docs/LIVE_SETUP.md): a Telegram bot, a cloudflared tunnel with `WEBHOOK_URL` for n8n, a Gmail credential, and the two workflows in `n8n/`.
+7. **Evals:** `py -m evals.run` (about 3 minutes, about $0.06; exits 1 if any case fails).
+8. **Tests:** `py -m unittest -v`. These are free: no model calls (a scripted fake model stands in), and Supabase tests create rows marked `LEO-TEST` and delete them (they skip if Supabase isn't configured). Add `LEO_LIVE_TESTS=1` to also send one real lead through a live server (about $0.002).

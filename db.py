@@ -162,20 +162,59 @@ def list_outbox(lead_id: str) -> list[dict[str, Any]]:
 
 
 def decide_outbox(outbox_id: str, status: str, at: str) -> bool:
-    """A human approves ('sent') or rejects a pending outbox email. Returns
-    False if it wasn't pending. Same atomic filter as set_status."""
-    if status not in ("sent", "rejected"):
+    """A human approves or rejects a pending outbox email. Returns False if
+    it wasn't pending. Same atomic filter as set_status.
+
+    status:
+      'sent'      simulated send (SEND_MODE=simulate): approved and "sent" at once.
+      'approved'  v3, SEND_MODE=n8n: approved and handed to n8n; it becomes
+                  'sent' only when n8n confirms (confirm_outbox_sent).
+      'rejected'  never sent.
+    """
+    if status not in ("sent", "approved", "rejected"):
         raise ValueError(f"Unknown outbox status: {status}")
     changes: dict[str, Any] = {"status": status}
     if status == "sent":
-        # Simulated send: approval and "sending" happen at the same moment.
         changes.update(approved_at=at, sent_at=at)
+    elif status == "approved":
+        changes["approved_at"] = at
     rows = _request(
         "PATCH",
         params={"id": f"eq.{_check_id(outbox_id, 'outbox id')}", "status": "eq.pending_approval", "select": "id"},
         json=changes, prefer="return=representation", table=OUTBOX,
     )
     return bool(rows)
+
+
+def confirm_outbox_sent(outbox_id: str, at: str, sent_to: str) -> bool:
+    """v3: n8n confirms that Gmail sent an approved email. Returns False if
+    the row isn't 'approved' (never approved, rejected, or already
+    confirmed), so a repeated confirmation changes nothing."""
+    rows = _request(
+        "PATCH",
+        params={"id": f"eq.{_check_id(outbox_id, 'outbox id')}", "status": "eq.approved", "select": "id"},
+        json={"status": "sent", "sent_at": at, "sent_to": sent_to},
+        prefer="return=representation", table=OUTBOX,
+    )
+    return bool(rows)
+
+
+def list_pending_outbox() -> list[dict[str, Any]]:
+    """Every outbox email still waiting for a human, oldest first (v3: lets
+    n8n re-send an approval prompt that got lost)."""
+    return _list_outbox_by_status("pending_approval")
+
+
+def list_awaiting_send() -> list[dict[str, Any]]:
+    """v3: approved emails n8n hasn't confirmed as sent, oldest first. One
+    that stays here means the Gmail send failed or was never confirmed."""
+    return _list_outbox_by_status("approved")
+
+
+def _list_outbox_by_status(status: str) -> list[dict[str, Any]]:
+    return _request(
+        "GET", params={"status": f"eq.{status}", "order": "created_at.asc", "select": "*"}, table=OUTBOX,
+    )
 
 
 # --- Helpers -----------------------------------------------------------------------

@@ -165,6 +165,16 @@ class FollowupTest(unittest.TestCase):
         self.assertEqual(script.calls, [])
         self.assertEqual(len(self.store.list_outbox(self.lead["id"])), 2)
 
+    def test_unconfirmed_send_blocks_another(self) -> None:
+        self.run_one(send())  # follow-up 1
+        [email] = [o for o in self.store.list_outbox(self.lead["id"]) if o["status"] == "pending_approval"]
+        self.store.decide_outbox(email["id"], "approved", NOW.isoformat())  # n8n hasn't confirmed it
+        self.store.set_follow_up(self.lead["id"], (NOW - timedelta(hours=1)).isoformat())
+        result, script = self.run_one(lead=self.saved())
+        self.assertEqual(result["action"], "skip")
+        self.assertIn("not confirmed sent", result["reason"])
+        self.assertEqual(script.calls, [])
+
     def test_model_failure_waits(self) -> None:
         result, _ = self.run_one(RuntimeError("API down"))
         self.assertEqual((result["action"], result["wait_days"]), ("wait", followup.FALLBACK_WAIT_DAYS))

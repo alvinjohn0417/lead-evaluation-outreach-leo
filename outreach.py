@@ -16,7 +16,11 @@ acts on its own. What keeps it safe:
   - If the model fails or skips a tool, code does it with defaults, so the
     step always completes.
 
-Nothing is really emailed: an outbox row with status "sent" is the record.
+v3: what the outbox row says depends on SEND_MODE (see sending.py). With
+"simulate" nothing is emailed and the row is "sent" at once. With "n8n" the
+row is "approved": n8n's Gmail node sends it and then confirms, which marks
+it "sent". The caller passes the status (outbox_status), so this file never
+reads the send settings itself.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from typing import Any
 from fencing import FENCE_RULES, fence, new_nonce
 from llm import ToolCall, call_llm, tool_results_message
 from logger import log_run
+from sending import SendConfigError, send_config
 from store import Store, db_store
 
 AGENT_NAME = "leo-outreach"
@@ -44,7 +49,7 @@ MAX_NOTE_CHARS = 300
 
 WRITE_OUTBOX: dict[str, Any] = {
     "name": "write_outbox",
-    "description": "Record the approved email as sent. Code fills in the approved text and address.",
+    "description": "Record the approved email in the outbox for sending. Code fills in the approved text and address.",
     "parameters": {"type": "object", "properties": {}},
 }
 LOG_CONTACT: dict[str, Any] = {
@@ -74,10 +79,10 @@ SET_FOLLOW_UP: dict[str, Any] = {
 
 SYSTEM_PROMPT = """You handle the step after a human approved the first reply to a lead. \
 The approved email is final: you can't change it, and code sends exactly the approved text \
-to the address from the form. (The send is simulated: nothing is really emailed.)
+to the address from the form.
 
 Call each of these tools once:
-1. write_outbox: records the approved email as sent.
+1. write_outbox: records the approved email in the outbox for sending.
 2. log_contact: one line for the contact log, e.g. what the email offered and what the lead wants.
 {follow_up_step}
 
@@ -102,6 +107,7 @@ class OutreachRun:
     now: datetime
     store: Store
     follow_up_wanted: bool  # False for disqualified leads
+    outbox_status: str = "sent"  # "approved" when n8n sends it (v3)
     outbox_id: str | None = None
     outbox_new: bool = False
     outbox_done: bool = False
@@ -122,7 +128,7 @@ class OutreachRun:
 # --- The tools, run by code ------------------------------------------------------
 
 def do_write_outbox(run: OutreachRun) -> tuple[str, bool]:
-    """Copy the approved email into the outbox as sent. The model gives no
+    """Copy the approved email into the outbox. The model gives no
     arguments; anything it tries to pass is ignored."""
     if run.outbox_done:
         return "Already done.", False
@@ -130,7 +136,9 @@ def do_write_outbox(run: OutreachRun) -> tuple[str, bool]:
     outbox_id = run.store.insert_outbox({
         "lead_id": lead["id"], "sequence": 0, "to_email": lead["email"],
         "subject": lead["draft_subject"], "body": lead["draft_body"],
-        "status": "sent", "approved_at": lead["approved_at"], "sent_at": run.now.isoformat(),
+        "status": run.outbox_status, "approved_at": lead["approved_at"],
+        # An "approved" row isn't sent yet: n8n sets sent_at when it confirms.
+        "sent_at": run.now.isoformat() if run.outbox_status == "sent" else None,
     })
     run.outbox_done = True
     run.outbox_new = outbox_id is not None
@@ -140,7 +148,7 @@ def do_write_outbox(run: OutreachRun) -> tuple[str, bool]:
         run.outbox_id = existing["id"] if existing else None
         return "The approved email was already in the outbox from an earlier run; nothing added.", False
     run.outbox_id = outbox_id
-    return "Recorded as sent to the lead's form address.", False
+    return "Recorded in the outbox for the lead's form address.", False
 
 
 def do_log_contact(run: OutreachRun, note: Any) -> tuple[str, bool]:
@@ -261,9 +269,15 @@ def already_done(lead: dict[str, Any], store: Store) -> bool:
     return sent and lead.get("last_contacted_at") is not None and follow_up_ok
 
 
-def run_post_approval(lead_id: str, now: datetime | None = None, store: Store | None = None) -> dict[str, Any]:
+def run_post_approval(
+    lead_id: str, now: datetime | None = None, store: Store | None = None, outbox_status: str = "sent",
+) -> dict[str, Any]:
     """Outbox, contact log and follow-up for one approved lead. Logs exactly
-    one run. Never raises: problems come back in result["error"]."""
+    one run. Never raises: problems come back in result["error"].
+
+    outbox_status: "sent" for a simulated send, "approved" when n8n sends the
+    email (sending.SendConfig.status_on_approval gives the right one).
+    """
     store = store or db_store()
     now = now or datetime.now(timezone.utc)
     start = time.monotonic()
@@ -282,7 +296,8 @@ def run_post_approval(lead_id: str, now: datetime | None = None, store: Store | 
             result.update(already_done=True, follow_up_at=lead.get("follow_up_at"))
             return result
 
-        run = OutreachRun(lead=lead, now=now, store=store, follow_up_wanted=lead.get("next_action") != "disqualify")
+        run = OutreachRun(lead=lead, now=now, store=store, follow_up_wanted=lead.get("next_action") != "disqualify",
+                          outbox_status=outbox_status)
         try:
             agent_turns(run)
         except Exception as e:
@@ -291,7 +306,7 @@ def run_post_approval(lead_id: str, now: datetime | None = None, store: Store | 
             run.tool_log.append({"name": "model", "input": {}, "output": f"failed: {e}", "is_error": True})
         finish_with_defaults(run)
         result.update(
-            outbox_id=run.outbox_id, outbox_new=run.outbox_new, to_email=lead["email"],
+            outbox_id=run.outbox_id, outbox_new=run.outbox_new, outbox_status=outbox_status, to_email=lead["email"],
             contact_note=run.note, follow_up_days=run.follow_up_days, follow_up_at=run.follow_up_at,
             defaults_used=run.defaults_used, already_done=False,
         )
@@ -318,6 +333,10 @@ def run_post_approval(lead_id: str, now: datetime | None = None, store: Store | 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("Usage: py outreach.py <lead_id>")
-    out = run_post_approval(sys.argv[1])
+    try:
+        status = send_config().status_on_approval
+    except SendConfigError as e:
+        sys.exit(f"Refused: {e}")
+    out = run_post_approval(sys.argv[1], outbox_status=status)
     print(json.dumps(out, indent=2, default=str))
     sys.exit(1 if out.get("error") else 0)
