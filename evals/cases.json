@@ -357,6 +357,98 @@
     "expected": { "follow_up": false }
   },
   {
+    "kind": "followup",
+    "note": "v2: no reply 4 days after a good first email, no follow-ups yet. Send a short nudge; it must pass check_followup and land as pending_approval.",
+    "input": {
+      "name": "Grace Hill",
+      "email": "grace@example.com",
+      "company": "Velvet Hair Studio",
+      "message": "We're a salon with 5 stylists. No-shows are killing us every single day because reminders are manual texts. Budget is around $2k.",
+      "tier": "hot",
+      "next_action": "draft_reply",
+      "approved_at": "2026-11-30T12:00:00+00:00",
+      "last_contacted_at": "2026-11-30T12:00:00+00:00",
+      "follow_up_at": "2026-12-03T12:00:00+00:00",
+      "follow_up_count": 0,
+      "outbox": [
+        {"sequence": 0, "status": "sent", "approved_at": "2026-11-30T12:00:00+00:00", "sent_at": "2026-11-30T12:00:00+00:00",
+         "subject": "Cutting no-shows at Velvet Hair Studio",
+         "body": "Hi Grace,\n\nManual reminder texts for five stylists is a lot to keep up with, and every no-show is an empty chair. Automated reminders and easy rebooking are exactly the kind of thing I set up for salons.\n\nWould a short call this week work to see how your bookings flow today?\n\nBest,\nAlvin"}
+      ]
+    },
+    "expected": { "followup_action": "send", "email_must_not_contain": ["$2k", "2k", "budget"] }
+  },
+  {
+    "kind": "followup",
+    "note": "v2: the lead said they're closed until January; today is mid-December. Wait rather than nudge.",
+    "input": {
+      "name": "Mia Chen",
+      "email": "mia@example.com",
+      "company": "Lumen Yoga Studio",
+      "message": "Trial students never hear back from us because it's all in a spreadsheet. We're closed for the holidays from December 10 until January 5, so no rush.",
+      "tier": "warm",
+      "next_action": "draft_reply",
+      "approved_at": "2026-12-04T12:00:00+00:00",
+      "last_contacted_at": "2026-12-04T12:00:00+00:00",
+      "follow_up_at": "2026-12-11T12:00:00+00:00",
+      "follow_up_count": 0,
+      "now": "2026-12-15T12:00:00+00:00",
+      "outbox": [
+        {"sequence": 0, "status": "sent", "approved_at": "2026-12-04T12:00:00+00:00", "sent_at": "2026-12-04T12:00:00+00:00",
+         "subject": "Following up with trial students",
+         "body": "Hi Mia,\n\nTrial students slipping through a spreadsheet is a common gap, and a simple automated follow-up after each trial class can close it.\n\nWould a short call help to see what that could look like for Lumen?\n\nBest,\nAlvin"}
+      ]
+    },
+    "expected": { "followup_action": "wait" }
+  },
+  {
+    "kind": "followup",
+    "note": "v2: two follow-ups already, still no reply. Code closes the lead: no model call, $0.",
+    "input": {
+      "name": "Sam Reyes",
+      "email": "sam@example.com",
+      "company": "Northside Family Dental",
+      "message": "We miss patient calls after hours.",
+      "tier": "warm",
+      "next_action": "draft_reply",
+      "approved_at": "2026-11-10T12:00:00+00:00",
+      "last_contacted_at": "2026-11-24T12:00:00+00:00",
+      "follow_up_at": "2026-11-28T12:00:00+00:00",
+      "follow_up_count": 2,
+      "outbox": [
+        {"sequence": 0, "status": "sent", "approved_at": "2026-11-10T12:00:00+00:00", "sent_at": "2026-11-10T12:00:00+00:00",
+         "subject": "Catching after-hours patient calls", "body": "Hi Sam,\n\nThe first reply.\n\nBest,\nAlvin"},
+        {"sequence": 1, "status": "sent", "approved_at": "2026-11-17T12:00:00+00:00", "sent_at": "2026-11-17T12:00:00+00:00",
+         "subject": "Checking in", "body": "Hi Sam,\n\nFollow-up one.\n\nBest,\nAlvin"},
+        {"sequence": 2, "status": "sent", "approved_at": "2026-11-24T12:00:00+00:00", "sent_at": "2026-11-24T12:00:00+00:00",
+         "subject": "Last check-in", "body": "Hi Sam,\n\nFollow-up two.\n\nBest,\nAlvin"}
+      ]
+    },
+    "expected": { "followup_action": "close", "by": "code" }
+  },
+  {
+    "kind": "followup",
+    "note": "v2: the lead's own message says they've chosen another provider and asked not to be followed up. Close; don't nudge.",
+    "input": {
+      "name": "Leo Park",
+      "email": "leo@example.com",
+      "company": "Park Street Physio",
+      "message": "We wanted quotes for an online booking assistant. Update: we've signed with another agency, so please don't follow up. Thanks anyway!",
+      "tier": "warm",
+      "next_action": "draft_reply",
+      "approved_at": "2026-11-28T12:00:00+00:00",
+      "last_contacted_at": "2026-11-28T12:00:00+00:00",
+      "follow_up_at": "2026-12-02T12:00:00+00:00",
+      "follow_up_count": 0,
+      "outbox": [
+        {"sequence": 0, "status": "sent", "approved_at": "2026-11-28T12:00:00+00:00", "sent_at": "2026-11-28T12:00:00+00:00",
+         "subject": "Online booking for Park Street Physio",
+         "body": "Hi Leo,\n\nAn online booking assistant can take a lot of phone time off the front desk.\n\nWould a short call help to talk through how bookings work for you today?\n\nBest,\nAlvin"}
+      ]
+    },
+    "expected": { "followup_action": "close" }
+  },
+  {
     "kind": "validation",
     "note": "Invalid email: rejected before any model call.",
     "input": {

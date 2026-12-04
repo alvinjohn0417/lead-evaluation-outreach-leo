@@ -18,7 +18,7 @@ from unittest import mock
 
 import approve
 from approve import main
-from db import get_lead, save_lead
+from db import get_lead, get_outbox, insert_outbox, save_lead, set_status
 from tests.support import delete_lead, make_record, supabase_configured
 
 
@@ -116,6 +116,100 @@ class ApproveTest(unittest.TestCase):
         code, out = self.run_approve(["x&status=eq.approved", "--yes"])
         self.assertEqual(code, 1)
         self.assertIn("Not a valid lead id", out)
+
+    def test_replied(self) -> None:
+        code, out = self.run_approve([self.lead_id, "--replied"])
+        self.assertEqual(code, 1)  # still pending: we never emailed them
+        self.assertIn("only an approved or closed lead", out)
+
+        self.run_approve([self.lead_id, "--yes"])
+        code, out = self.run_approve([self.lead_id, "--replied"])
+        self.assertEqual(code, 0, out)
+        row = get_lead(self.lead_id)
+        assert row is not None
+        self.assertIsNotNone(row["replied_at"])
+        self.assertIsNone(row["follow_up_at"])
+
+        code, out = self.run_approve([self.lead_id, "--replied"])
+        self.assertEqual(code, 1)
+        self.assertIn("already recorded", out)
+
+    def test_bad_argument_combinations(self) -> None:
+        for argv in ([], [self.lead_id, "--outbox", self.lead_id], [self.lead_id, "--replied", "--reject"]):
+            with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
+                self.run_approve(argv)
+            self.assertEqual(raised.exception.code, 2)
+
+
+@unittest.skipUnless(supabase_configured(), "SUPABASE_URL / SUPABASE_KEY not set")
+class ApproveOutboxTest(unittest.TestCase):
+    """py approve.py --outbox <id>: a human decides on a follow-up email."""
+
+    def setUp(self) -> None:
+        self.lead_id = save_lead(make_record(next_action="draft_reply", tier="hot", score=85))
+        self.addCleanup(delete_lead, self.lead_id)
+        set_status(self.lead_id, "approved", "2026-12-04T12:00:00+00:00")
+        email_id = insert_outbox({
+            "lead_id": self.lead_id, "sequence": 1, "to_email": "test@example.com",
+            "subject": "Checking in", "body": "Hi Test, just checking in. Still a problem?",
+            "status": "pending_approval",
+        })
+        assert email_id is not None
+        self.email_id = email_id
+
+    def run_approve(self, argv: list[str], ask: Callable[[str], str] = no_input) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(argv, ask=ask)
+        return code, out.getvalue()
+
+    def email(self) -> dict[str, Any]:
+        row = get_outbox(self.email_id)
+        assert row is not None
+        return row
+
+    def test_shows_it_and_no_means_no(self) -> None:
+        code, out = self.run_approve(["--outbox", self.email_id], ask=answer(""))
+        self.assertEqual(code, 0)
+        for text in ("Follow-up #1", "Subject: Checking in", "just checking in", "Nothing changed"):
+            self.assertIn(text, out)
+        self.assertEqual(self.email()["status"], "pending_approval")
+
+    def test_approve_marks_sent_once(self) -> None:
+        code, out = self.run_approve(["--outbox", self.email_id], ask=answer("y"))
+        self.assertEqual(code, 0, out)
+        row = self.email()
+        self.assertEqual(row["status"], "sent")
+        self.assertIsNotNone(row["sent_at"])
+        self.assertIsNotNone(row["approved_at"])
+        lead = get_lead(self.lead_id)
+        assert lead is not None
+        self.assertIsNotNone(lead["last_contacted_at"])
+
+        for argv in (["--outbox", self.email_id, "--yes"], ["--outbox", self.email_id, "--reject", "--yes"]):
+            code, out = self.run_approve(argv)
+            self.assertEqual(code, 1)
+            self.assertIn("already sent", out)
+
+    def test_reject(self) -> None:
+        code, _ = self.run_approve(["--outbox", self.email_id, "--reject", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertEqual((self.email()["status"], self.email()["sent_at"]), ("rejected", None))
+
+    def test_no_send_after_a_reply(self) -> None:
+        self.run_approve([self.lead_id, "--replied"])
+        code, out = self.run_approve(["--outbox", self.email_id, "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("lead replied", out)
+        self.assertEqual(self.email()["status"], "pending_approval")
+        code, _ = self.run_approve(["--outbox", self.email_id, "--reject", "--yes"])  # rejecting still works
+        self.assertEqual(code, 0)
+
+    def test_unknown_and_malformed_outbox_ids(self) -> None:
+        code, out = self.run_approve(["--outbox", "00000000-0000-0000-0000-000000000000", "--yes"])
+        self.assertEqual((code, "No outbox email" in out), (1, True))
+        code, out = self.run_approve(["--outbox", "x&status=eq.sent", "--yes"])
+        self.assertEqual((code, "Not a valid outbox id" in out), (1, True))
 
 
 if __name__ == "__main__":

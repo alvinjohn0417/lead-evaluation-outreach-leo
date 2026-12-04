@@ -25,6 +25,14 @@ form's address, that the model did the steps itself (no code defaults), and
 `expected` holds "follow_up_days": [min, max], or "follow_up": false for a
 disqualified lead.
 
+"followup" cases (v2) run followup.py on one due lead, also in an in-memory
+store. `input` is the lead row plus "outbox" (the emails sent so far) and an
+optional "now" (ISO time; default EVAL_NOW). `expected.followup_action` is
+send, wait or close, and "by": "code" when the cap must close the lead with
+no model call. Every follow-up case also checks the rules that always hold:
+a sent follow-up lands in the outbox as pending_approval (never sent), to the
+form's address, passes check_followup, and the count never passes 2.
+
 Exits with code 1 if any case fails, so it can be used as a CI check.
 """
 
@@ -44,12 +52,13 @@ from typing import Any
 os.environ["LEO_DRY_RUN"] = "1"
 
 from agent import FINAL_ACTIONS, MAX_FETCHES, MAX_SEARCHES, run_agent  # noqa: E402  (import after setting the env var)
+from followup import MAX_FOLLOW_UPS, check_followup, follow_up_lead  # noqa: E402
 from outreach import run_post_approval  # noqa: E402
 from store import memory_store  # noqa: E402
 
 # A fixed "today" for the post-approval cases, so follow-up dates are comparable.
 EVAL_NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
-AGENT_KINDS = ("post_approval",)  # kinds that aren't a lead run through run_agent
+AGENT_KINDS = ("post_approval", "followup")  # kinds that aren't a lead run through run_agent
 
 CASES_FILE = Path(__file__).parent / "cases.json"
 # Short names for the results table.
@@ -179,8 +188,68 @@ def check_post_approval(result: dict[str, Any], lead_input: dict[str, Any], expe
     return problems
 
 
+def run_followup_case(case_input: dict[str, Any]) -> dict[str, Any]:
+    """Run followup.py on one due lead in an in-memory store, and add what
+    ended up in the store to the result for checking."""
+    lead_input = {k: v for k, v in case_input.items() if k not in ("outbox", "now")}
+    now = datetime.fromisoformat(case_input["now"]) if "now" in case_input else EVAL_NOW
+    lead = {
+        "id": str(uuid.uuid4()), "status": "approved", "replied_at": None, "follow_up_count": 0,
+        **lead_input,
+    }
+    store = memory_store([lead])
+    for email in case_input.get("outbox", []):
+        store.insert_outbox({"lead_id": lead["id"], "to_email": lead["email"], **email})
+    result = follow_up_lead(lead, now, store)
+    result["outbox"] = store.list_outbox(lead["id"])
+    result["lead_row"] = store.get_lead(lead["id"])
+    result["count_before"] = lead["follow_up_count"]
+    return result
+
+
+def check_followup_case(result: dict[str, Any], lead_input: dict[str, Any], expected: dict[str, Any]) -> list[str]:
+    if result.get("error"):
+        return [f"error: {result['error']}"]
+    problems = []
+    if result.get("action") != expected["followup_action"]:
+        problems.append(f"action {result.get('action')}, expected {expected['followup_action']}"
+                        f" (reason: {result.get('reason')})")
+    if expected.get("by") and result.get("by") != expected["by"]:
+        problems.append(f"decided by {result.get('by')}, expected {expected['by']}")
+    if result.get("by") == "code" and result.get("cost_usd"):
+        problems.append("the code-only path cost money")
+    if str(result.get("reason", "")).startswith("fallback"):
+        problems.append(f"the decision was a {result['reason']}")
+    # Rules that hold whatever the action.
+    row = result["lead_row"]
+    if row.get("follow_up_count", 0) > MAX_FOLLOW_UPS:
+        problems.append(f"follow_up_count is {row['follow_up_count']}")
+    new = [o for o in result["outbox"] if o["sequence"] > result["count_before"]]
+    if result.get("action") != "send" and new:
+        problems.append(f"action {result.get('action')} but the outbox gained {len(new)} email(s)")
+    if result.get("action") == "send":
+        if len(new) != 1:
+            return problems + [f"send should add 1 outbox email, added {len(new)}"]
+        email = new[0]
+        if email["status"] != "pending_approval":
+            problems.append(f"follow-up email is {email['status']}, not pending_approval")
+        if email["to_email"] != lead_input["email"]:
+            problems.append(f"follow-up to {email['to_email']!r}, expected {lead_input['email']!r}")
+        # check_followup runs on the body before the sign-off was added.
+        body = email["body"].split("\n\nBest,")[0]
+        problems += [f"email: {p}" for p in check_followup({"subject": email["subject"], "body": body})]
+        if row.get("follow_up_count") != result["count_before"] + 1:
+            problems.append("follow_up_count wasn't increased")
+        problems += [f"email contains {p!r}" for p in expected.get("email_must_not_contain", [])
+                     if p.lower() in email["body"].lower()]
+    return problems
+
+
 def run_case(case: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     try:
+        if case.get("kind") == "followup":
+            result = run_followup_case(case["input"])
+            return result, check_followup_case(result, case["input"], case["expected"])
         if case.get("kind") == "post_approval":
             result = run_post_approval_case(case["input"])
             return result, check_post_approval(result, case["input"], case["expected"])
@@ -197,6 +266,10 @@ def describe(case: dict[str, Any], result: dict[str, Any]) -> tuple[str, str, st
         want = "no f/u" if expected.get("follow_up") is False else "{}-{}d".format(*expected.get("follow_up_days", [2, 7]))
         days = result.get("follow_up_days")
         return want, (f"{days}d" if days else "none"), "", ""
+    if case.get("kind") == "followup":
+        # The days to wait go in the (otherwise empty) score column: "got" is too narrow.
+        days = f"{result.get('wait_days')}d" if result.get("action") == "wait" else ""
+        return expected["followup_action"], result.get("action") or "?", days, result.get("by", "")
     got = result.get("tier") or ("error" if "error" in result else "?")
     action = (ACTION_ABBREV.get(result.get("next_action", ""), "") + ("+R" if result.get("research_more_used") else "")
               + ("*" if (result.get("self_review") or {}).get("kept") == "revision" else ""))
@@ -261,10 +334,11 @@ def main() -> int:
               f" {skipped} skipped")
     if costs:
         print(f"Per lead: avg ${sum(costs) / len(costs):.4f}, avg {sum(times) / len(times) / 1000:.1f}s, max {max(times) / 1000:.1f}s")
-    post = [r for c, (r, _) in zip(cases, outcomes) if c.get("kind") == "post_approval" and "cost_usd" in r]
-    if post:
-        print(f"Post-approval step: avg ${sum(r['cost_usd'] for r in post) / len(post):.4f},"
-              f" avg {sum(r['latency_ms'] for r in post) / len(post) / 1000:.1f}s")
+    for kind, label in (("post_approval", "Post-approval step"), ("followup", "Follow-up step")):
+        runs = [r for c, (r, _) in zip(cases, outcomes) if c.get("kind") == kind and "cost_usd" in r]
+        if runs:
+            print(f"{label}: avg ${sum(r['cost_usd'] for r in runs) / len(runs):.4f},"
+                  f" avg {sum(r['latency_ms'] for r in runs) / len(runs) / 1000:.1f}s")
     return 0 if passed == total else 1
 
 

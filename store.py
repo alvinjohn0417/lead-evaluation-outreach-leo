@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable
 
 import db
@@ -28,6 +29,10 @@ class Store:
     insert_outbox: Callable[[dict[str, Any]], str | None]
     mark_contacted: Callable[[str, str], bool]
     set_follow_up: Callable[[str, str | None], bool]
+    # Used by followup.py:
+    list_due_followups: Callable[[str], list[dict[str, Any]]]
+    count_follow_up: Callable[[str, int, str | None], bool]
+    close_lead: Callable[[str, str], bool]
 
 
 def db_store() -> Store:
@@ -37,6 +42,9 @@ def db_store() -> Store:
         insert_outbox=db.insert_outbox,
         mark_contacted=db.mark_contacted,
         set_follow_up=db.set_follow_up,
+        list_due_followups=db.list_due_followups,
+        count_follow_up=db.count_follow_up,
+        close_lead=db.close_lead,
     )
 
 
@@ -80,4 +88,35 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
         row["follow_up_at"] = at
         return True
 
-    return Store(get_lead, list_outbox, insert_outbox, mark_contacted, set_follow_up)
+    def list_due_followups(now: str) -> list[dict[str, Any]]:
+        # Compare as datetimes, not strings: "+00:00" and "Z" spell the same
+        # moment differently, and a string comparison would get that wrong.
+        cutoff = datetime.fromisoformat(now)
+        due = [
+            dict(r) for r in rows.values()
+            if r.get("status") == "approved" and not r.get("replied_at")
+            and r.get("follow_up_at") and datetime.fromisoformat(r["follow_up_at"]) <= cutoff
+        ]
+        return sorted(due, key=lambda r: datetime.fromisoformat(r["follow_up_at"]))
+
+    def count_follow_up(lead_id: str, expected_count: int, next_at: str | None) -> bool:
+        row = rows.get(lead_id)
+        if not row or row.get("status") != "approved" or row.get("replied_at"):
+            return False
+        if row.get("follow_up_count", 0) != expected_count:
+            return False
+        if expected_count + 1 > 2:
+            raise DbError("leads.follow_up_count must be 0-2")  # the database's check
+        row["follow_up_count"] = expected_count + 1
+        row["follow_up_at"] = next_at
+        return True
+
+    def close_lead(lead_id: str, reason: str) -> bool:
+        row = rows.get(lead_id)
+        if not row or row.get("status") != "approved":
+            return False
+        row.update(status="closed", closed_reason=reason, follow_up_at=None)
+        return True
+
+    return Store(get_lead, list_outbox, insert_outbox, mark_contacted, set_follow_up,
+                 list_due_followups, count_follow_up, close_lead)
