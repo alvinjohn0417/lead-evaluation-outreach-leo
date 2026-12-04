@@ -35,7 +35,7 @@ LEAD = {
 }
 STUB_RESULT: dict[str, Any] = {
     "lead_id": "11111111-1111-1111-1111-111111111111", "score": 50, "tier": "warm",
-    "status": "pending_approval", "stopped_reason": "complete", "draft_body": "not returned",
+    "next_action": "draft_reply", "status": "pending_approval", "stopped_reason": "complete", "draft_body": "not returned",
 }
 
 
@@ -78,7 +78,7 @@ class ServerTest(unittest.TestCase):
         resp = self.post(LEAD)
         self.assertEqual(resp.status_code, 201)
         # The response carries the summary; the draft stays in the database.
-        self.assertEqual(resp.json(), {k: STUB_RESULT[k] for k in ("lead_id", "score", "tier", "status", "stopped_reason")})
+        self.assertEqual(resp.json(), {k: STUB_RESULT[k] for k in ("lead_id", "score", "tier", "next_action", "status", "stopped_reason")})
         self.run_lead.assert_called_once_with(LEAD, save=True)
 
     def test_save_failure_is_502(self) -> None:
@@ -113,6 +113,7 @@ class LiveServerTest(unittest.TestCase):
         assert row is not None
         self.assertEqual(row["status"], "pending_approval")
         self.assertIn(row["tier"], ("hot", "warm", "cold"))
+        self.assertEqual(resp.json()["next_action"], row["next_action"])
 
     def _wait_until_up(self, base: str) -> None:
         for _ in range(50):

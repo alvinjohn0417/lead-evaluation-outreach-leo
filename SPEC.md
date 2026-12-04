@@ -100,3 +100,73 @@ business sites (research only reads public pages). No real customer data.
 
 ## Demo (2 minutes)
 Lead submitted (CLI, or the optional n8n form) -> agent runs -> Supabase row with score, tier and draft -> `approve.py` -> status changes.
+
+---
+
+# v2: more decisions for the agent
+
+v1 above stays as the record. v2 (branch `v2`) gives the model more decisions and adds the
+steps after approval. The plan is in `PLAN-v2.md`.
+
+## Principle
+The agent acts on its own by default. A human approves only irreversible actions that reach
+the outside world. In v2 the only such action is an email going into the outbox (the send is
+simulated: an outbox row with status `sent` is the record).
+
+## Guardrails (v2)
+The v1 guardrails still hold, with one change:
+- **Nothing enters the outbox as `sent` without a human approving that exact text.** The first
+  reply is approved with `approve.py <lead_id>`; each follow-up with `approve.py --outbox <id>`.
+- Code still scores, findings still need a URL a tool returned, untrusted text is still fenced,
+  the budgets still apply, and code checks every draft.
+- The model never chooses where an email goes or what an approved email says: code copies the
+  form's address and the approved text.
+
+## Next action
+After scoring, the model calls `choose_next_action`: `draft_reply`, `ask_clarifying_question`,
+`disqualify` or `research_more`.
+- Code limits the actions by tier: hot/warm may use all four; cold may not get `draft_reply`.
+  A hot or warm lead may be disqualified, but only with a reason, and a human sees it at approval.
+- `research_more` is allowed once, and only while the search/fetch budget and time allow.
+- A missing, invalid or late answer falls back to v1's behaviour (`draft_reply` for hot/warm,
+  `disqualify` for cold), with the reason recorded as a fallback.
+- Drafts by action: `draft_reply` -> a reply suggesting a call; `ask_clarifying_question` -> one
+  question; `disqualify` -> the polite fixed template, which is never followed up.
+- Control tools (`submit_assessment`, `choose_next_action`) don't count toward the 6 tool calls.
+  The hard limit stays 60 seconds.
+
+## Self-review
+Every model draft that passes the code checks gets one critique-and-revise call against the same
+rule list the writer saw. A revision must pass the code checks too, or the original is kept.
+Skipped (and logged) when fewer than ~8 seconds of the budget remain. The result is saved in
+`leads.self_review`.
+
+## After approval (`outreach.py`)
+Approving a lead runs the post-approval step: the approved email goes into the outbox as `sent`
+word for word, the contact is logged (`last_contacted_at`), and the model picks the follow-up
+delay, which code clamps to 2-7 days. A disqualified lead gets no follow-up. If the step fails,
+the lead stays approved and `py outreach.py <id>` retries it safely (one email per lead and
+sequence number).
+
+## Follow-ups (`followup.py`)
+Run by hand: `py followup.py` (`--dry-run` to preview). It handles approved leads with no reply
+whose `follow_up_at` has passed. For each, the model chooses `send`, `wait` or `close`.
+- **At most 2 follow-ups**, enforced in code and by a database check. At the cap, code closes the
+  lead without a model call.
+- `send`: at most 80 words, no links or email addresses, no prices, budgets or timelines. One
+  retry; otherwise the lead waits 2 days. The email goes into the outbox as `pending_approval`.
+- `wait`: 1-14 days. `close`: status `closed` with a reason.
+- No new follow-up is drafted while an earlier one still awaits approval.
+- `py approve.py <lead_id> --replied` records a reply, which stops follow-ups.
+
+## Success criteria (v2)
+- Next action matches the expected value on at least 80% of the labelled eval cases.
+- Zero outbox rows are `sent` without approval.
+- The follow-up cap is never exceeded.
+- Self-review runs on 100% of model drafts (unless skipped for time, which is logged).
+- The v1 criteria still hold (tier at least 12/15).
+
+## Out of scope for v2
+- Real email sending.
+- Reading replies from an inbox automatically (a human records them with `--replied`).
+- Scheduling `followup.py` (an n8n Schedule trigger may come later).

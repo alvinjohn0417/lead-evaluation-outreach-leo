@@ -56,6 +56,9 @@ def create_lead(
         "lead_id": result["lead_id"],
         "score": result["score"],
         "tier": result["tier"],
+        # v2: what the agent decided to do (draft_reply, ask_clarifying_question
+        # or disqualify), so a caller like n8n can route on it.
+        "next_action": result["next_action"],
         "status": result["status"],
         "stopped_reason": result["stopped_reason"],
     }
