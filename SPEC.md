@@ -170,3 +170,68 @@ whose `follow_up_at` has passed. For each, the model chooses `send`, `wait` or `
 - Real email sending.
 - Reading replies from an inbox automatically (a human records them with `--replied`).
 - Scheduling `followup.py` (an n8n Schedule trigger may come later).
+
+---
+
+# v3: live-ready human approval
+
+v1 and v2 above stay as the record. v3 (branch `v3`) moves every human decision from the terminal
+to Telegram, driven by n8n, and lets n8n's Gmail node send approved emails for real. Setup is in
+`docs/LIVE_SETUP.md`.
+
+## Principle
+Unchanged: the agent acts on its own, and a human approves the exact text of every email before
+it reaches anyone. v3 changes where that approval happens (Telegram, or still the terminal) and
+makes the send real.
+
+## Channels
+- **n8n runs locally**, reachable from Telegram through a Cloudflare tunnel (`WEBHOOK_URL`).
+  L.E.O. itself stays on `127.0.0.1`; only n8n calls it, with `X-API-Key`.
+- **Telegram** is the approval channel: one message per decision with Approve / Reject buttons
+  inside the chat, restricted to one Telegram user ID.
+- **Gmail** (n8n's node) sends. L.E.O. never talks to Gmail; it returns the exact email to send.
+
+## Sending (`SEND_MODE`, `TEST_RECIPIENT`)
+- `SEND_MODE=simulate` (default): nothing is emailed; an approved email is `sent` at once (v2).
+- `SEND_MODE=n8n`: an approved email is `approved` (handed to n8n); it becomes `sent` only when
+  n8n confirms with `POST /outbox/{id}/sent`, recording `sent_to`. A failed send stays visible as
+  `approved` (`GET /outbox/pending`, `awaiting_send`).
+- `TEST_RECIPIENT`: every email goes to this address instead of the lead's, with
+  `[TEST → lead@address]` in the subject.
+- **Fail closed:** `SEND_MODE=n8n` with no `TEST_RECIPIENT` is refused unless
+  `LEO_ALLOW_REAL_SEND=1`. The check runs before an approval changes anything.
+
+## API (all need `X-API-Key`)
+| Endpoint | Does |
+|---|---|
+| `POST /leads` | evaluate a lead; returns the approval summary, incl. `telegram_text` |
+| `GET /leads/{id}` | the approval summary and follow-up state |
+| `POST /leads/{id}/approve` · `/reject` · `/replied` | the human decisions of `approve.py` |
+| `POST /followups/run` | run the follow-up agent; returns new drafts to approve |
+| `GET /outbox/pending` | follow-ups awaiting approval, and approved emails not yet confirmed sent |
+| `POST /outbox/{id}/approve` · `/reject` | decide a follow-up |
+| `POST /outbox/{id}/sent` | n8n confirms the Gmail send (only from `approved`, once) |
+
+- One copy of the rules (`decisions.py`) serves the API and `approve.py`.
+- Deciding twice is a 409 and never returns the email again, so n8n can't send it twice.
+  Unknown or malformed ids are 404, a database failure is 502, unsafe send settings are 503.
+
+## Guardrails (v3)
+The v1 and v2 guardrails still hold, plus:
+- An email counts as `sent` only after the real send is confirmed (n8n mode).
+- No follow-up is drafted while an approved email awaits that confirmation: if the send failed,
+  the lead never got it.
+- The email n8n sends is built only from the stored, approved outbox row; n8n copies fields.
+- The Telegram text is escaped for Markdown (n8n's send-and-wait always uses it), so a lead's
+  words can't add formatting or break the approval message.
+- n8n's attribution footer is off, so the approved text goes out unchanged.
+
+## Success criteria (v3)
+- Approving, rejecting and follow-ups work from Telegram with no terminal or Supabase access.
+- During testing, every real email lands only in `TEST_RECIPIENT`.
+- Approving twice never sends twice (409).
+- All v2 criteria still hold.
+
+## Out of scope for v3
+- Reading replies from the inbox automatically (`POST /leads/{id}/replied` records one).
+- Hosting n8n in the cloud; a fixed tunnel URL (a named tunnel is documented as the next step).
