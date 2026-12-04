@@ -11,7 +11,7 @@ import unittest
 from typing import Any
 
 from decisions import (
-    CONFLICT, NOT_FOUND, OK, REFUSED, check_lead_pending, decide_lead, decide_outbox_email,
+    CONFLICT, NOT_FOUND, OK, REFUSED, check_lead_pending, confirm_sent, decide_lead, decide_outbox_email,
     record_replied,
 )
 from store import Store, memory_store
@@ -97,6 +97,27 @@ class DecideOutboxEmailTest(unittest.TestCase):
         self.assertEqual(refused.code, REFUSED)
         self.assertIn("replied", refused.message)
         self.assertEqual(decide_outbox_email(outbox_id, False, store, NOW).code, OK)
+
+    def test_n8n_mode_approves_then_confirm_sends_once(self) -> None:
+        store = memory_store([lead(status="approved")])
+        outbox_id = with_follow_up(store)
+        self.assertEqual(confirm_sent(outbox_id, "me@example.com", store, NOW).code, CONFLICT)  # not approved yet
+        outcome = decide_outbox_email(outbox_id, True, store, NOW, approved_status="approved")
+        self.assertEqual((outcome.code, outcome.data["email"]["status"]), (OK, "approved"))
+
+        done = confirm_sent(outbox_id, "me@example.com", store, NOW)
+        self.assertEqual((done.code, done.data["email"]["status"], done.data["email"]["sent_to"]),
+                         (OK, "sent", "me@example.com"))
+        again = confirm_sent(outbox_id, "me@example.com", store, NOW)
+        self.assertEqual(again.code, CONFLICT)
+        self.assertIn("is sent, not approved", again.message)
+        self.assertEqual(confirm_sent("nope", "me@example.com", store, NOW).code, NOT_FOUND)
+
+    def test_rejected_email_cant_be_confirmed(self) -> None:
+        store = memory_store([lead(status="approved")])
+        outbox_id = with_follow_up(store)
+        decide_outbox_email(outbox_id, False, store, NOW)
+        self.assertEqual(confirm_sent(outbox_id, "me@example.com", store, NOW).code, CONFLICT)
 
     def test_unknown_email(self) -> None:
         self.assertEqual(decide_outbox_email("nope", True, memory_store([]), NOW).code, NOT_FOUND)

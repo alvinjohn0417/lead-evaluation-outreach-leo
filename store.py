@@ -39,6 +39,8 @@ class Store:
     get_outbox: Callable[[str], dict[str, Any] | None]
     decide_outbox: Callable[[str, str, str], bool]
     list_pending_outbox: Callable[[], list[dict[str, Any]]]
+    confirm_outbox_sent: Callable[[str, str, str], bool]
+    list_awaiting_send: Callable[[], list[dict[str, Any]]]
 
 
 def db_store() -> Store:
@@ -56,6 +58,8 @@ def db_store() -> Store:
         get_outbox=db.get_outbox,
         decide_outbox=db.decide_outbox,
         list_pending_outbox=db.list_pending_outbox,
+        confirm_outbox_sent=db.confirm_outbox_sent,
+        list_awaiting_send=db.list_awaiting_send,
     )
 
 
@@ -79,10 +83,12 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
             raise DbError("outbox.sequence must be 0-2")
         if row.get("status") == "sent" and not (row.get("approved_at") and row.get("sent_at")):
             raise DbError("a sent outbox row needs approved_at and sent_at")
+        if row.get("status") == "approved" and not row.get("approved_at"):
+            raise DbError("an approved outbox row needs approved_at")  # sql/v3.sql
         if any(o["lead_id"] == row["lead_id"] and o["sequence"] == row["sequence"] for o in outbox):
             return None  # like on_conflict ignore-duplicates
         new = {"id": str(uuid.uuid4()), "created_at": datetime.now(timezone.utc).isoformat(),
-               "status": "pending_approval", "approved_at": None, "sent_at": None, **row}
+               "status": "pending_approval", "approved_at": None, "sent_at": None, "sent_to": None, **row}
         outbox.append(new)
         return new["id"]
 
@@ -151,7 +157,7 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
         return dict(row) if row else None
 
     def decide_outbox(outbox_id: str, status: str, at: str) -> bool:
-        if status not in ("sent", "rejected"):
+        if status not in ("sent", "approved", "rejected"):
             raise ValueError(f"Unknown outbox status: {status}")
         row = next((o for o in outbox if o["id"] == outbox_id), None)
         if not row or row["status"] != "pending_approval":
@@ -159,13 +165,27 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
         row["status"] = status
         if status == "sent":
             row.update(approved_at=at, sent_at=at)
+        elif status == "approved":
+            row["approved_at"] = at
         return True
 
-    def list_pending_outbox() -> list[dict[str, Any]]:
-        pending = [dict(o) for o in outbox if o["status"] == "pending_approval"]
-        return sorted(pending, key=lambda o: o["created_at"])
+    def confirm_outbox_sent(outbox_id: str, at: str, sent_to: str) -> bool:
+        row = next((o for o in outbox if o["id"] == outbox_id), None)
+        if not row or row["status"] != "approved":
+            return False
+        row.update(status="sent", sent_at=at, sent_to=sent_to)
+        return True
 
-    # Keywords, not positions: with 13 fields, a wrong order would be an easy
+    def by_status(status: str) -> list[dict[str, Any]]:
+        return sorted((dict(o) for o in outbox if o["status"] == status), key=lambda o: o["created_at"])
+
+    def list_pending_outbox() -> list[dict[str, Any]]:
+        return by_status("pending_approval")
+
+    def list_awaiting_send() -> list[dict[str, Any]]:
+        return by_status("approved")
+
+    # Keywords, not positions: with 15 fields, a wrong order would be an easy
     # and silent mistake.
     return Store(
         get_lead=get_lead, list_outbox=list_outbox, insert_outbox=insert_outbox,
@@ -173,4 +193,5 @@ def memory_store(leads: list[dict[str, Any]]) -> Store:
         list_due_followups=list_due_followups, count_follow_up=count_follow_up, close_lead=close_lead,
         set_status=set_status, record_reply=record_reply, get_outbox=get_outbox,
         decide_outbox=decide_outbox, list_pending_outbox=list_pending_outbox,
+        confirm_outbox_sent=confirm_outbox_sent, list_awaiting_send=list_awaiting_send,
     )

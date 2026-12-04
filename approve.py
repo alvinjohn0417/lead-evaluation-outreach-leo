@@ -12,8 +12,11 @@ Only a lead still in pending_approval can change, so running it twice is
 refused. The same goes for an outbox email: only a pending one can change.
 
 v2: approving also runs the post-approval step (outreach.py): the approved
-email goes into the outbox as sent (simulated; nothing is really emailed),
-the contact is logged and a follow-up check is scheduled. If that step
+email goes into the outbox, the contact is logged and a follow-up check is
+scheduled. v3: with SEND_MODE=simulate the outbox row is "sent" at once
+(nothing is emailed); with SEND_MODE=n8n it's "approved" and waits for n8n
+to send it and confirm (see sending.py). Unsafe send settings refuse the
+approval before anything changes. If that step
 fails, the lead stays approved and you can retry with `py outreach.py <id>`.
 """
 
@@ -29,6 +32,7 @@ from decisions import (
     REFUSED, check_lead_pending, check_outbox_email, decide_lead, decide_outbox_email, record_replied,
 )
 from outreach import run_post_approval
+from sending import SendConfigError, send_config
 from store import db_store
 
 
@@ -48,6 +52,13 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
         return replied(args.lead_id)
     approve = not args.reject
     store = db_store()
+    outbox_status = "sent"
+    if approve:  # rejecting sends nothing, so the send settings don't matter
+        try:
+            outbox_status = send_config().status_on_approval
+        except SendConfigError as e:
+            print(f"Refused: {e}")
+            return 1
     try:
         checked = check_lead_pending(args.lead_id, store)
         if not checked.ok:
@@ -67,18 +78,18 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
     if not outcome.ok:
         return 1
     if approve:
-        return after_approval(args.lead_id)
+        return after_approval(args.lead_id, outbox_status)
     return 0
 
 
-def after_approval(lead_id: str) -> int:
+def after_approval(lead_id: str, outbox_status: str = "sent") -> int:
     """Run the post-approval step and report it. Returns the exit code.
 
     The approval itself already happened and stays: a failure here only
     means the outbox/follow-up part needs a retry.
     """
     try:
-        result = run_post_approval(lead_id)
+        result = run_post_approval(lead_id, outbox_status=outbox_status)
     except Exception as e:  # run_post_approval shouldn't raise; this is a safety net
         result = {"error": f"{type(e).__name__}: {e}"}
     if result.get("error"):
@@ -88,8 +99,13 @@ def after_approval(lead_id: str) -> int:
     if result.get("already_done"):
         print("Post-approval step was already done earlier.")
         return 0
-    sent = "recorded as sent" if result.get("outbox_new") else "was already in the outbox"
-    print(f"Outbox: the approved email to {result['to_email']} {sent} (simulated; nothing is emailed).")
+    if not result.get("outbox_new"):
+        print(f"Outbox: the approved email to {result['to_email']} was already in the outbox.")
+    elif result.get("outbox_status", "sent") == "sent":
+        print(f"Outbox: the approved email to {result['to_email']} recorded as sent (simulated; nothing is emailed).")
+    else:
+        print(f"Outbox: the approved email to {result['to_email']} is approved and waits for n8n to send it "
+              "(GET /outbox/pending lists it under awaiting_send).")
     if result.get("follow_up_at"):
         print(f"Follow-up check: {result['follow_up_at'][:10]} ({result['follow_up_days']} days).")
     else:
@@ -120,6 +136,13 @@ def decide_follow_up_email(outbox_id: str, reject: bool, yes: bool, ask: Callabl
     """
     store = db_store()
     try:
+        config = send_config()
+    except SendConfigError as e:
+        if not reject:  # rejecting sends nothing, so the send settings don't matter
+            print(f"Refused: {e}")
+            return 1
+        config = None
+    try:
         checked = check_outbox_email(outbox_id, not reject, store)
         if not checked.ok:
             print(checked.message)
@@ -131,7 +154,8 @@ def decide_follow_up_email(outbox_id: str, reject: bool, yes: bool, ask: Callabl
         if not yes and not _confirm(ask, "rejected" if reject else "approved", "follow-up email"):
             print("Nothing changed.")
             return 0
-        outcome = decide_outbox_email(outbox_id, not reject, store, _now())
+        approved_status = config.status_on_approval if config else "sent"
+        outcome = decide_outbox_email(outbox_id, not reject, store, _now(), approved_status)
     except DbError as e:
         print(f"Error: {e}")
         return 1

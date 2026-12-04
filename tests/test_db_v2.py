@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 
 from db import (
-    DbError, close_lead, count_follow_up, decide_outbox, get_lead, get_outbox, insert_outbox,
+    DbError, close_lead, confirm_outbox_sent, count_follow_up, list_awaiting_send, decide_outbox, get_lead, get_outbox, insert_outbox,
     list_due_followups, list_outbox, list_pending_outbox, mark_contacted, record_reply, save_lead, set_follow_up,
     set_status,
 )
@@ -203,6 +203,34 @@ class DbV2Test(unittest.TestCase):
         ours = [o["id"] for o in list_pending_outbox() if o["lead_id"] == lead_id]
         self.assertEqual(ours, [second])
 
+    # --- v3 (sql/v3.sql) -------------------------------------------------------
+
+    def test_approved_then_confirmed_sent_once(self) -> None:
+        lead_id = self.new_lead()
+        outbox_id = insert_outbox(self.outbox_row(lead_id, sequence=1))
+        assert outbox_id
+        self.assertFalse(confirm_outbox_sent(outbox_id, iso(NOW), "me@example.com"))  # not approved yet
+
+        self.assertTrue(decide_outbox(outbox_id, "approved", iso(NOW)))
+        row = get_outbox(outbox_id)
+        assert row is not None
+        self.assertEqual((row["status"], row["sent_at"], row["sent_to"]), ("approved", None, None))
+        self.assertIsNotNone(row["approved_at"])
+        self.assertIn(outbox_id, [o["id"] for o in list_awaiting_send()])
+
+        self.assertTrue(confirm_outbox_sent(outbox_id, iso(NOW), "me@example.com"))
+        row = get_outbox(outbox_id)
+        assert row is not None
+        self.assertEqual((row["status"], row["sent_to"]), ("sent", "me@example.com"))
+        self.assertIsNotNone(row["sent_at"])
+        self.assertNotIn(outbox_id, [o["id"] for o in list_awaiting_send()])
+        self.assertFalse(confirm_outbox_sent(outbox_id, iso(NOW), "me@example.com"))  # only once
+
+    def test_database_refuses_approved_without_approved_at(self) -> None:
+        lead_id = self.new_lead()
+        with self.assertRaises(DbError):
+            insert_outbox(self.outbox_row(lead_id, status="approved"))
+
     def test_bad_ids_raise_before_any_query(self) -> None:
         for call in (
             lambda: get_outbox("x&status=eq.sent"),
@@ -213,7 +241,7 @@ class DbV2Test(unittest.TestCase):
             with self.assertRaises(DbError):
                 call()
         with self.assertRaises(ValueError):
-            decide_outbox("00000000-0000-0000-0000-000000000000", "approved", iso(NOW))
+            decide_outbox("00000000-0000-0000-0000-000000000000", "pending_approval", iso(NOW))
 
     def test_outbox_rls_blocks_anonymous_access(self) -> None:
         # With RLS on and no policies, a request without the secret key gets

@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -45,15 +46,25 @@ def all_three(days: Any = 4, note: str = "Offered a call about DM bookings.") ->
 
 
 class OutreachTest(unittest.TestCase):
-    def run_step(self, lead: dict[str, Any], *replies: Any, store: Any = None) -> tuple[dict[str, Any], Any, Script, Any]:
+    def run_step(self, lead: dict[str, Any], *replies: Any, store: Any = None,
+                 outbox_status: str = "sent") -> tuple[dict[str, Any], Any, Script, Any]:
         store = store or memory_store([lead])
         script = Script(*replies)
         with mock.patch.object(outreach, "call_llm", script), \
                 mock.patch.object(outreach, "log_run") as log_run:
-            result = outreach.run_post_approval(lead["id"], now=NOW, store=store)
+            result = outreach.run_post_approval(lead["id"], now=NOW, store=store, outbox_status=outbox_status)
         log_run.assert_called_once()  # CLAUDE.md: exactly one log per run
         self.log_kwargs = log_run.call_args.kwargs
         return result, store, script, log_run
+
+    def test_n8n_mode_leaves_the_email_approved_for_n8n(self) -> None:
+        lead = approved_lead()
+        result, store, _, _ = self.run_step(lead, all_three(days=4), outbox_status="approved")
+        self.assertNotIn("error", result)
+        [row] = store.list_outbox(lead["id"])
+        # Not "sent" yet: that's n8n's confirmation, after Gmail sends it.
+        self.assertEqual((row["status"], row["approved_at"], row["sent_at"]), ("approved", lead["approved_at"], None))
+        self.assertEqual(result["outbox_status"], "approved")
 
     def test_happy_path(self) -> None:
         lead = approved_lead()
@@ -191,6 +202,10 @@ class OutreachSupabaseTest(unittest.TestCase):
     """approve.py -> outreach.py -> the real outbox, with a scripted model."""
 
     def setUp(self) -> None:
+        # approve.main reads the send settings; these tests pick them, not .env.
+        env = mock.patch.dict(os.environ, {"SEND_MODE": "simulate", "TEST_RECIPIENT": "", "LEO_ALLOW_REAL_SEND": ""})
+        env.start()
+        self.addCleanup(env.stop)
         self.lead_id = save_lead(make_record(next_action="draft_reply", tier="hot", score=85,
                                              draft_source="model"))
         self.addCleanup(delete_lead, self.lead_id)

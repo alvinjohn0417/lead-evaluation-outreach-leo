@@ -10,6 +10,7 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
+from db import DbError
 from store import memory_store
 
 AT = "2026-12-04T12:00:00+00:00"
@@ -81,6 +82,24 @@ class OutboxDecisionTest(unittest.TestCase):
         row = self.store.get_outbox(self.outbox_id)
         assert row is not None
         self.assertEqual((row["status"], row["sent_at"]), ("rejected", None))
+
+    def test_approved_then_confirmed_once(self) -> None:
+        self.assertFalse(self.store.confirm_outbox_sent(self.outbox_id, AT, "me@example.com"))
+        self.assertTrue(self.store.decide_outbox(self.outbox_id, "approved", AT))
+        self.assertEqual([o["id"] for o in self.store.list_awaiting_send()], [self.outbox_id])
+        row = self.store.get_outbox(self.outbox_id)
+        assert row is not None
+        self.assertEqual((row["status"], row["approved_at"], row["sent_at"]), ("approved", AT, None))
+        self.assertTrue(self.store.confirm_outbox_sent(self.outbox_id, AT, "me@example.com"))
+        row = self.store.get_outbox(self.outbox_id)
+        assert row is not None
+        self.assertEqual((row["status"], row["sent_at"], row["sent_to"]), ("sent", AT, "me@example.com"))
+        self.assertFalse(self.store.confirm_outbox_sent(self.outbox_id, AT, "me@example.com"))
+        self.assertEqual(self.store.list_awaiting_send(), [])
+
+    def test_approved_row_needs_approved_at(self) -> None:
+        with self.assertRaises(DbError):
+            self.store.insert_outbox(email(sequence=2, status="approved"))
 
     def test_unknown_status(self) -> None:
         with self.assertRaises(ValueError):

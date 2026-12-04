@@ -110,18 +110,45 @@ def check_outbox_email(outbox_id: str, approve: bool, store: Store) -> Outcome:
     return Outcome(OK, "", {"email": email, "lead": lead})
 
 
-def decide_outbox_email(outbox_id: str, approve: bool, store: Store, now: str) -> Outcome:
-    """Approve (mark sent) or reject one pending follow-up email."""
+def decide_outbox_email(
+    outbox_id: str, approve: bool, store: Store, now: str, approved_status: str = "sent",
+) -> Outcome:
+    """Approve or reject one pending follow-up email.
+
+    approved_status: "sent" for a simulated send; "approved" when n8n sends
+    it (v3), and it becomes "sent" when n8n confirms (confirm_sent).
+    """
     checked = check_outbox_email(outbox_id, approve, store)
     if not checked.ok:
         return checked
     email, lead = checked.data["email"], checked.data["lead"]
-    new_status = "sent" if approve else "rejected"
+    new_status = approved_status if approve else "rejected"
     if not store.decide_outbox(outbox_id, new_status, now):
         return Outcome(CONFLICT, "Refused: the email is no longer pending_approval.")
     if approve:
-        store.mark_contacted(lead["id"], now)  # a sent follow-up is a contact too
+        # A follow-up is a contact too. Recorded at approval even when n8n
+        # sends it a moment later: close enough for "when did we last write".
+        store.mark_contacted(lead["id"], now)
+    if new_status == "sent":
         message = f"Follow-up to {email['to_email']} recorded as sent (simulated; nothing is emailed)."
+    elif new_status == "approved":
+        message = f"Follow-up to {email['to_email']} approved; it counts as sent once n8n confirms the send."
     else:
         message = "Follow-up rejected. It counts toward the follow-up limit and won't be sent."
     return Outcome(OK, message, {"status": new_status, "email": store.get_outbox(outbox_id), "lead": lead})
+
+
+# --- n8n confirms a real send (v3) ---------------------------------------------------
+
+def confirm_sent(outbox_id: str, sent_to: str, store: Store, now: str) -> Outcome:
+    """n8n's Gmail node sent an approved email: mark it sent. Only an
+    'approved' row changes, once, so a repeated confirmation is a conflict
+    rather than a second record of the same send."""
+    email = store.get_outbox(outbox_id)
+    if email is None:
+        return Outcome(NOT_FOUND, f"No outbox email with id {outbox_id}.")
+    if email["status"] != "approved":
+        return Outcome(CONFLICT, f"Refused: this email is {email['status']}, not approved.", {"email": email})
+    if not store.confirm_outbox_sent(outbox_id, now, sent_to):
+        return Outcome(CONFLICT, "Refused: the email is no longer approved.")
+    return Outcome(OK, f"Recorded as sent to {sent_to}.", {"status": "sent", "email": store.get_outbox(outbox_id)})

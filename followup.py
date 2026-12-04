@@ -21,7 +21,9 @@ What code decides, not the model:
     atomic "only if it's still n" update, so two runs at once can't both
     send follow-up number n+1.
   - While a follow-up waits for approval, the lead is skipped: no second
-    email is drafted on top of one nobody has looked at yet.
+    email is drafted on top of one nobody has looked at yet. v3: the same
+    while an approved email waits for n8n to confirm it was sent: if the
+    Gmail send failed, the lead never got it, so no follow-up builds on it.
 """
 
 from __future__ import annotations
@@ -262,6 +264,12 @@ def follow_up_lead(lead: dict[str, Any], now: datetime, store: Store, dry_run: b
             # A follow-up is still waiting for a human. Drafting another now
             # would stack emails nobody has approved; look again next run.
             result.update(action="skip", reason=f"follow-up {pending[0]['id']} still awaits approval")
+            return result
+        unconfirmed = [o for o in outbox if o.get("status") == "approved"]
+        if unconfirmed:
+            # Approved, but n8n hasn't confirmed sending it (v3). It may not
+            # have gone out, so "they didn't reply" isn't known yet.
+            result.update(action="skip", reason=f"email {unconfirmed[0]['id']} is approved but not confirmed sent")
             return result
         if count >= MAX_FOLLOW_UPS:
             # The cap, decided by code: no model call, no cost.
