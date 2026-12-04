@@ -24,8 +24,12 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from db import DbError, decide_outbox, get_lead, get_outbox, mark_contacted, record_reply, set_status
+from db import DbError
+from decisions import (
+    REFUSED, check_lead_pending, check_outbox_email, decide_lead, decide_outbox_email, record_replied,
+)
 from outreach import run_post_approval
+from store import db_store
 
 
 def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
@@ -33,39 +37,36 @@ def main(argv: list[str], ask: Callable[[str], str] = input) -> int:
 
     `ask` is the function that asks the question: input() normally, a stub in
     tests, so the flow can be tested without anyone typing.
+
+    The rules themselves live in decisions.py, shared with the HTTP API
+    (server.py); this file only shows, asks and prints.
     """
     args = _parse_args(argv)
     if args.outbox:
         return decide_follow_up_email(args.outbox, args.reject, args.yes, ask)
     if args.replied:
         return replied(args.lead_id)
-    new_status = "rejected" if args.reject else "approved"
+    approve = not args.reject
+    store = db_store()
     try:
-        lead = get_lead(args.lead_id)
-        if lead is None:
-            print(f"No lead with id {args.lead_id}.")
-            return 1
-        if lead["status"] != "pending_approval":
-            print(f"Refused: this lead is already {lead['status']}.")
+        checked = check_lead_pending(args.lead_id, store)
+        if not checked.ok:
+            print(checked.message)
             return 1
 
-        print(format_lead(lead))
-        if not args.yes and not _confirm(ask, new_status):
+        print(format_lead(checked.data["lead"]))
+        if not args.yes and not _confirm(ask, "approved" if approve else "rejected"):
             print("Nothing changed.")
             return 0
-
-        # approved_at records when a human said yes; a rejection leaves it empty.
-        approved_at = datetime.now(timezone.utc).isoformat() if new_status == "approved" else None
-        if not set_status(args.lead_id, new_status, approved_at):
-            # Someone else changed it between our read and our update.
-            print("Refused: the lead is no longer pending_approval.")
-            return 1
+        outcome = decide_lead(args.lead_id, approve, store, _now())
     except DbError as e:
         print(f"Error: {e}")
         return 1
 
-    print(f"Lead {args.lead_id} is now {new_status}.")
-    if new_status == "approved":
+    print(outcome.message)
+    if not outcome.ok:
+        return 1
+    if approve:
         return after_approval(args.lead_id)
     return 0
 
@@ -103,69 +104,43 @@ def replied(lead_id: str) -> int:
     at leads with no reply). No y/N question: it records a fact rather than
     sending anything."""
     try:
-        lead = get_lead(lead_id)
-        if lead is None:
-            print(f"No lead with id {lead_id}.")
-            return 1
-        if lead.get("replied_at"):
-            print(f"Refused: a reply was already recorded at {lead['replied_at'][:16].replace('T', ' ')} UTC.")
-            return 1
-        if not record_reply(lead_id, datetime.now(timezone.utc).isoformat()):
-            # record_reply only matches approved or closed leads: a lead we
-            # never emailed can't have replied to us.
-            print(f"Refused: this lead is {lead['status']}; only an approved or closed lead can reply.")
-            return 1
+        outcome = record_replied(lead_id, db_store(), _now())
     except DbError as e:
         print(f"Error: {e}")
         return 1
-    print(f"Reply recorded for {lead['company']}. No more follow-ups for this lead.")
-    return 0
+    print(outcome.message)
+    return 0 if outcome.ok else 1
 
 
 def decide_follow_up_email(outbox_id: str, reject: bool, yes: bool, ask: Callable[[str], str]) -> int:
     """Approve (mark sent) or reject one pending follow-up email from followup.py.
 
     Approving is refused if the lead has replied or was closed since the email
-    was drafted: a follow-up to someone who already answered would be wrong.
-    Rejecting is always allowed.
+    was drafted (see decisions.check_outbox_email). Rejecting is always allowed.
     """
+    store = db_store()
     try:
-        email = get_outbox(outbox_id)
-        if email is None:
-            print(f"No outbox email with id {outbox_id}.")
-            return 1
-        if email["status"] != "pending_approval":
-            print(f"Refused: this email is already {email['status']}.")
-            return 1
-        lead = get_lead(email["lead_id"])
-        if lead is None:  # can't happen with the foreign key; checked anyway
-            print("Refused: the email's lead no longer exists.")
-            return 1
-        if not reject and (lead.get("replied_at") or lead["status"] != "approved"):
-            why = "replied" if lead.get("replied_at") else f"is {lead['status']}"
-            print(f"Refused: the lead {why}, so this follow-up shouldn't go out. "
-                  f"Reject it with:  py approve.py --outbox {outbox_id} --reject")
+        checked = check_outbox_email(outbox_id, not reject, store)
+        if not checked.ok:
+            print(checked.message)
+            if checked.code == REFUSED and "email" in checked.data:
+                print(f"Reject it with:  py approve.py --outbox {outbox_id} --reject")
             return 1
 
-        print(format_email(email, lead))
-        new_status = "rejected" if reject else "sent"
+        print(format_email(checked.data["email"], checked.data["lead"]))
         if not yes and not _confirm(ask, "rejected" if reject else "approved", "follow-up email"):
             print("Nothing changed.")
             return 0
-        now = datetime.now(timezone.utc).isoformat()
-        if not decide_outbox(outbox_id, new_status, now):
-            print("Refused: the email is no longer pending_approval.")
-            return 1
-        if new_status == "sent":
-            mark_contacted(lead["id"], now)  # a sent follow-up is a contact too
+        outcome = decide_outbox_email(outbox_id, not reject, store, _now())
     except DbError as e:
         print(f"Error: {e}")
         return 1
-    if new_status == "sent":
-        print(f"Follow-up to {email['to_email']} recorded as sent (simulated; nothing is emailed).")
-    else:
-        print("Follow-up rejected. It counts toward the follow-up limit and won't be sent.")
-    return 0
+    print(outcome.message)
+    return 0 if outcome.ok else 1
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def format_email(email: dict[str, Any], lead: dict[str, Any]) -> str:
