@@ -5,14 +5,19 @@ The text is built here, in code, rather than in n8n expressions: it's the
 same whichever endpoint returns it, it can be tested, and n8n only copies
 one field into the Telegram node.
 
-The text is plain on purpose. The lead's own words are in it, and with
-Telegram's Markdown or HTML formatting on, a lead could write formatting (or
-a link that looks like something else) into the approval message itself.
-The n8n Telegram node must keep "Parse Mode" unset for the same reason.
+Two versions of each text:
+  approval_text   plain text, for anything that isn't Telegram.
+  telegram_text   the same, escaped for Telegram's (legacy) Markdown.
+n8n's Telegram "send and wait" node always sends with parse_mode Markdown
+(checked in n8n 2.35's source; it can't be turned off). The lead's own words
+are in the message, so without escaping, a `_` or `*` in them would turn on
+formatting, or an unmatched one would make Telegram refuse the whole message
+("can't parse entities"), and the approval would never arrive.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # Telegram rejects messages over 4096 characters. A long draft is cut (the
@@ -45,6 +50,7 @@ def approval_summary(lead: dict[str, Any]) -> dict[str, Any]:
         "stopped_reason": lead.get("stopped_reason"),
         "approval_needed": lead.get("status") == "pending_approval",
         "approval_text": approval_text(lead),
+        "telegram_text": telegram_escape(approval_text(lead)),
     }
 
 
@@ -84,6 +90,7 @@ def follow_up_summary(email: dict[str, Any], lead: dict[str, Any]) -> dict[str, 
         "body": email.get("body"),
         "created_at": email.get("created_at"),
         "approval_text": follow_up_text(email, lead),
+        "telegram_text": telegram_escape(follow_up_text(email, lead)),
     }
 
 
@@ -97,6 +104,13 @@ def follow_up_text(email: dict[str, Any], lead: dict[str, Any]) -> str:
         "",
         str(email.get("body") or ""),
     ]))
+
+
+def telegram_escape(text: str) -> str:
+    """Escape Telegram's legacy Markdown: a backslash before _ * ` and [
+    makes Telegram show the character instead of starting formatting.
+    (The same rule is repeated in the n8n workflows' notice nodes.)"""
+    return re.sub(r"([_*`\[])", r"\\\1", text)
 
 
 def _fit(text: str) -> str:

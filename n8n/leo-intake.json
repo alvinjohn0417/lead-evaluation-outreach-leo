@@ -1,5 +1,5 @@
 {
-  "name": "L.E.O. lead intake",
+  "name": "L.E.O. lead intake (v3)",
   "nodes": [
     {
       "parameters": {
@@ -48,49 +48,385 @@
         "url": "http://127.0.0.1:8000/leads",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
-        "sendBody": true,
-        "bodyParameters": {
-          "parameters": [
-            {
-              "name": "name",
-              "value": "={{ $json.name }}"
-            },
-            {
-              "name": "email",
-              "value": "={{ $json.email }}"
-            },
-            {
-              "name": "company",
-              "value": "={{ $json.company }}"
-            },
-            {
-              "name": "website",
-              "value": "={{ $json.website }}"
-            },
-            {
-              "name": "message",
-              "value": "={{ $json.message }}"
-            }
-          ]
-        },
         "options": {
-          "timeout": 90000
-        }
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: $json.name, email: $json.email, company: $json.company, website: $json.website, message: $json.message }) }}"
       },
       "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.5,
+      "typeVersion": 4.2,
       "position": [
-        224,
+        220,
         0
       ],
-      "id": "f5c23587-bb28-4510-9478-2aa093880bab",
-      "name": "HTTP Request",
+      "id": "921ecb4b-c2ae-4dc4-9a8e-c1d3403d6b59",
+      "name": "Evaluate lead",
       "credentials": {
         "httpHeaderAuth": {
           "id": "Xwh83DWQLiCMJuXs",
           "name": "Header Auth account"
         }
       }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "420d373c-0bf2-4a5b-8187-34f2f40eca06",
+              "leftValue": "={{ $json.statusCode === 201 && $json.body.approval_needed === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "id": "1f13b9bc-4555-4a29-83a9-8ccaf7d639ec",
+      "name": "Needs approval?"
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "message": "={{ $json.body.telegram_text }}",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Approve & send",
+            "disapproveLabel": "Reject"
+          }
+        },
+        "chatApproval": true,
+        "approverIds": "YOUR_TELEGRAM_USER_ID",
+        "postDecisionBehavior": "showOutcome",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        660,
+        -100
+      ],
+      "id": "4bb1a9be-8b55-451a-8b46-d80cf9a2ae3e",
+      "name": "Ask in Telegram",
+      "webhookId": "cf1e7bea-fe26-4f26-be31-4d4a6785ff84"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst r = $input.first().json;\ntext = `L.E.O. could not evaluate a form lead (HTTP ${r.statusCode}): ${r.body?.detail ?? JSON.stringify(r.body ?? '')}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "id": "d2ed3559-8acf-45c1-8f73-a1c0d5efea7e",
+      "name": "Notice: intake failed"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "Markdown"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        200
+      ],
+      "id": "d2a27642-0070-4e62-95a5-2ed465508d9c",
+      "name": "Telegram notice (intake)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cfff744e-411c-4ca8-81d3-ee6f4bae46ef",
+              "leftValue": "={{ $json.data.approved === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        -100
+      ],
+      "id": "5d9555b2-861d-4d23-beda-0c0f24dcb941",
+      "name": "Approved? (lead)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://127.0.0.1:8000/leads/{{ $('Evaluate lead').item.json.body.lead_id }}/approve",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        -220
+      ],
+      "id": "3c83fe95-77f5-46fd-b7dd-92f84cda8d6d",
+      "name": "Approve (lead)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://127.0.0.1:8000/leads/{{ $('Evaluate lead').item.json.body.lead_id }}/reject",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        100
+      ],
+      "id": "f4f5a139-3d9c-43c3-911b-b67b404b76ab",
+      "name": "Reject (lead)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "863deb88-0ab9-4968-8288-1bd417d77b43",
+              "leftValue": "={{ $json.statusCode === 200 && !!$json.body.email && $json.body.email.send === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        -220
+      ],
+      "id": "5ea3297e-6673-4def-a20a-8fece3f8fe24",
+      "name": "Send email? (lead)"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Approve (lead)').item.json.body.email.to }}",
+        "subject": "={{ $('Approve (lead)').item.json.body.email.subject }}",
+        "emailType": "text",
+        "message": "={{ $('Approve (lead)').item.json.body.email.body }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        -340
+      ],
+      "id": "44357d95-a0f3-407a-a120-2300f0979400",
+      "name": "Send with Gmail (lead)",
+      "webhookId": "c54fa762-f198-4379-a640-18463e307767",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://127.0.0.1:8000/outbox/{{ $('Approve (lead)').item.json.body.email.outbox_id }}/sent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ sent_to: $('Approve (lead)').item.json.body.email.to }) }}"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -400
+      ],
+      "id": "ae04ed04-a81b-48e2-ba1e-4f4e2d8827cf",
+      "name": "Confirm sent (lead)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst r = $input.first().json;\ntext = r.statusCode === 200\n  ? `Rejected: ${$('Evaluate lead').item.json.body.company}. Nothing was sent.`\n  : `Reject failed (HTTP ${r.statusCode}): ${r.body?.detail ?? ''}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        100
+      ],
+      "id": "13936900-c5c6-4abd-895a-bfd2bc6cbfb2",
+      "name": "Notice: rejected (lead)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst a = $input.first().json;\nif (a.statusCode !== 200) {\n  text = `Approve refused (HTTP ${a.statusCode}): ${a.body?.detail ?? ''}`;\n} else if (a.body.post_approval_error) {\n  text = `Approved ${$('Evaluate lead').item.json.body.company}, but nothing was handed out to send: ${a.body.post_approval_error}`;\n} else {\n  text = `Approved ${$('Evaluate lead').item.json.body.company}. SEND_MODE=simulate: nothing was emailed.`;\n}\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -100
+      ],
+      "id": "b971696f-c1b8-42dc-b357-ca66b2cb8be6",
+      "name": "Notice: not sent (lead)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst e = $('Approve (lead)').item.json.body.email;\nconst err = $input.first().json.error;\ntext = `Approved ${$('Evaluate lead').item.json.body.company}, but Gmail failed, so it was NOT sent. It stays approved (GET /outbox/pending, awaiting_send): ${err?.message ?? JSON.stringify(err ?? '')}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        -220
+      ],
+      "id": "2559964e-cea5-486c-af67-f6e4170b1b27",
+      "name": "Notice: Gmail failed (lead)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst e = $('Approve (lead)').item.json.body.email;\nconst c = $input.first().json;\nconst where = e.test_mode ? `${e.to} (test inbox; the lead is ${e.intended_to})` : e.to;\ntext = c.statusCode === 200\n  ? `Sent ${$('Evaluate lead').item.json.body.company} to ${where}: ${e.subject}`\n  : `Gmail sent ${$('Evaluate lead').item.json.body.company} to ${where}, but L.E.O. could not record it (HTTP ${c.statusCode}): ${c.body?.detail ?? ''}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -400
+      ],
+      "id": "6c426096-428d-4389-9567-364dc696be3e",
+      "name": "Notice: sent (lead)"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "Markdown"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2200,
+        -100
+      ],
+      "id": "429b866d-90f8-463c-b7d5-db9c6619727d",
+      "name": "Telegram notice (lead)"
     }
   ],
   "pinData": {},
@@ -99,7 +435,189 @@
       "main": [
         [
           {
-            "node": "HTTP Request",
+            "node": "Evaluate lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate lead": {
+      "main": [
+        [
+          {
+            "node": "Needs approval?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs approval?": {
+      "main": [
+        [
+          {
+            "node": "Ask in Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice: intake failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: intake failed": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (intake)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask in Telegram": {
+      "main": [
+        [
+          {
+            "node": "Approved? (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved? (lead)": {
+      "main": [
+        [
+          {
+            "node": "Approve (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approve (lead)": {
+      "main": [
+        [
+          {
+            "node": "Send email? (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject (lead)": {
+      "main": [
+        [
+          {
+            "node": "Notice: rejected (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email? (lead)": {
+      "main": [
+        [
+          {
+            "node": "Send with Gmail (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice: not sent (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send with Gmail (lead)": {
+      "main": [
+        [
+          {
+            "node": "Confirm sent (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice: Gmail failed (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm sent (lead)": {
+      "main": [
+        [
+          {
+            "node": "Notice: sent (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: rejected (lead)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: not sent (lead)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: Gmail failed (lead)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (lead)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: sent (lead)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (lead)",
             "type": "main",
             "index": 0
           }
@@ -112,11 +630,7 @@
     "executionOrder": "v1",
     "binaryMode": "separate"
   },
-  "versionId": "1b87ccb8-277e-43cf-8f07-88a70bc968f7",
-  "meta": {
-    "instanceId": "357ea51f4a332ed411136ca83b295a7d94b83367a86c4a497efe505a3232c3b4"
-  },
-  "nodeGroups": [],
+  "versionId": "1e532132-e1d9-4b61-9808-b638ecd0505e",
   "id": "bINjb0nViJm6PXPI",
   "tags": []
 }

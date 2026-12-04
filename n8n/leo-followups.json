@@ -1,0 +1,701 @@
+{
+  "name": "L.E.O. follow-ups (v3)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "e3d0740d-8939-4f2e-bc92-1bd5ba16d95d",
+      "name": "Every day at 09:00"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8000/followups/run",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 600000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "id": "128d2866-1d06-4493-9315-54ecff42f87e",
+      "name": "Run follow-ups",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d4100cd2-a3b8-407b-b748-c9109944a997",
+              "leftValue": "={{ $json.statusCode === 200 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "id": "bbc42601-c190-41e9-911a-87cdab60aff1",
+      "name": "Run OK?"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst r = $input.first().json.body;\nconst actions = Object.entries(r.actions).map(([k, v]) => `${v} ${k}`).join(', ');\nif (r.due === 0) return [];  // nothing due: stay quiet\ntext = `Follow-ups: ${r.due} due (${actions}). ${r.pending.length} draft(s) to approve.`;\nif (r.errors.length) text += ` Errors: ${r.errors.map((e) => e.error).join('; ')}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "id": "e931e808-74b6-4122-af3a-034b1956d629",
+      "name": "Notice: run summary"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst r = $input.first().json;\ntext = `The follow-up run failed (HTTP ${r.statusCode}): ${r.body?.detail ?? JSON.stringify(r.body ?? '')}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        400
+      ],
+      "id": "01016f2b-2378-428e-adfe-a0d766d0fe59",
+      "name": "Notice: run failed"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "Markdown"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        300
+      ],
+      "id": "8fb980c8-41e6-44e0-9efd-9e56c9f26c62",
+      "name": "Telegram notice (run)"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "body.pending",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        660,
+        -100
+      ],
+      "id": "2500241a-e53d-41a8-a4d8-d418de5a31af",
+      "name": "One item per draft"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        880,
+        -100
+      ],
+      "id": "8b76c508-6508-4d11-ae3a-a352ad635ca8",
+      "name": "Loop over drafts"
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "message": "={{ $json.telegram_text }}",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Approve & send",
+            "disapproveLabel": "Reject"
+          }
+        },
+        "chatApproval": true,
+        "approverIds": "YOUR_TELEGRAM_USER_ID",
+        "postDecisionBehavior": "showOutcome",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        -100
+      ],
+      "id": "037378c2-9016-4b18-84f7-9c2c222aeed8",
+      "name": "Ask in Telegram",
+      "webhookId": "3c3ade5d-4a8d-40c6-b5fd-521ca470ff46"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "2a946b37-8a3b-4f39-8a73-abc6cc00b3e8",
+              "leftValue": "={{ $json.data.approved === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "id": "11860877-1d99-49bd-89ed-a8b6ad26b6a4",
+      "name": "Approved? (follow-up)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://127.0.0.1:8000/outbox/{{ $('Loop over drafts').item.json.outbox_id }}/approve",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        -220
+      ],
+      "id": "51c2caa5-f065-4eb0-b70a-3f2491c0f44f",
+      "name": "Approve (follow-up)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://127.0.0.1:8000/outbox/{{ $('Loop over drafts').item.json.outbox_id }}/reject",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        100
+      ],
+      "id": "8dd8abe8-1dd7-44ac-9e71-ec05709b297e",
+      "name": "Reject (follow-up)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "56ac5ca3-5b22-4576-9511-34053952cbe1",
+              "leftValue": "={{ $json.statusCode === 200 && !!$json.body.email && $json.body.email.send === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        -220
+      ],
+      "id": "0eb45063-4c46-4db3-9752-f8cbcdc234fb",
+      "name": "Send email? (follow-up)"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Approve (follow-up)').item.json.body.email.to }}",
+        "subject": "={{ $('Approve (follow-up)').item.json.body.email.subject }}",
+        "emailType": "text",
+        "message": "={{ $('Approve (follow-up)').item.json.body.email.body }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1980,
+        -340
+      ],
+      "id": "39a040ed-5096-4b13-b363-03d0d7145d97",
+      "name": "Send with Gmail (follow-up)",
+      "webhookId": "900a8ee9-9794-4a43-a5fe-5c7536c04ce2",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://127.0.0.1:8000/outbox/{{ $('Approve (follow-up)').item.json.body.email.outbox_id }}/sent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ sent_to: $('Approve (follow-up)').item.json.body.email.to }) }}"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        -400
+      ],
+      "id": "599ab2fa-ec6e-4ff9-9e84-16f465b7e345",
+      "name": "Confirm sent (follow-up)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "Xwh83DWQLiCMJuXs",
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst r = $input.first().json;\ntext = r.statusCode === 200\n  ? `Rejected: follow-up #${$('Loop over drafts').item.json.sequence} for ${$('Loop over drafts').item.json.company}. Nothing was sent.`\n  : `Reject failed (HTTP ${r.statusCode}): ${r.body?.detail ?? ''}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        100
+      ],
+      "id": "2e9514cc-e433-4aa8-95c9-4c60f07ab514",
+      "name": "Notice: rejected (follow-up)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst a = $input.first().json;\nif (a.statusCode !== 200) {\n  text = `Approve refused (HTTP ${a.statusCode}): ${a.body?.detail ?? ''}`;\n} else if (a.body.post_approval_error) {\n  text = `Approved follow-up #${$('Loop over drafts').item.json.sequence} for ${$('Loop over drafts').item.json.company}, but nothing was handed out to send: ${a.body.post_approval_error}`;\n} else {\n  text = `Approved follow-up #${$('Loop over drafts').item.json.sequence} for ${$('Loop over drafts').item.json.company}. SEND_MODE=simulate: nothing was emailed.`;\n}\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -100
+      ],
+      "id": "3d837745-141b-4fd2-9998-7a40d340036d",
+      "name": "Notice: not sent (follow-up)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst e = $('Approve (follow-up)').item.json.body.email;\nconst err = $input.first().json.error;\ntext = `Approved follow-up #${$('Loop over drafts').item.json.sequence} for ${$('Loop over drafts').item.json.company}, but Gmail failed, so it was NOT sent. It stays approved (GET /outbox/pending, awaiting_send): ${err?.message ?? JSON.stringify(err ?? '')}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -220
+      ],
+      "id": "e02dd904-9e11-4306-8f8b-c91db2a3d9a8",
+      "name": "Notice: Gmail failed (follow-up)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/[_*`\\[]/g, (c) => '\\\\' + c);\nlet text = '';\n\nconst e = $('Approve (follow-up)').item.json.body.email;\nconst c = $input.first().json;\nconst where = e.test_mode ? `${e.to} (test inbox; the lead is ${e.intended_to})` : e.to;\ntext = c.statusCode === 200\n  ? `Sent follow-up #${$('Loop over drafts').item.json.sequence} for ${$('Loop over drafts').item.json.company} to ${where}: ${e.subject}`\n  : `Gmail sent follow-up #${$('Loop over drafts').item.json.sequence} for ${$('Loop over drafts').item.json.company} to ${where}, but L.E.O. could not record it (HTTP ${c.statusCode}): ${c.body?.detail ?? ''}`;\nreturn [{ json: { text: esc(text) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        -400
+      ],
+      "id": "1a973d58-6cb5-4ec4-98c4-cd791c1ce9eb",
+      "name": "Notice: sent (follow-up)"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "Markdown"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2640,
+        -100
+      ],
+      "id": "d8da8887-6581-448d-aaf2-6ad3ee11a20e",
+      "name": "Telegram notice (follow-up)"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Every day at 09:00": {
+      "main": [
+        [
+          {
+            "node": "Run follow-ups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run follow-ups": {
+      "main": [
+        [
+          {
+            "node": "Run OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run OK?": {
+      "main": [
+        [
+          {
+            "node": "One item per draft",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notice: run summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice: run failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: run summary": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (run)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: run failed": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (run)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per draft": {
+      "main": [
+        [
+          {
+            "node": "Loop over drafts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop over drafts": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Ask in Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask in Telegram": {
+      "main": [
+        [
+          {
+            "node": "Approved? (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved? (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Approve (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approve (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Send email? (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reject (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Notice: rejected (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email? (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Send with Gmail (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice: not sent (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send with Gmail (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Confirm sent (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice: Gmail failed (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm sent (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Notice: sent (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: rejected (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: not sent (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: Gmail failed (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice: sent (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Telegram notice (follow-up)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram notice (follow-up)": {
+      "main": [
+        [
+          {
+            "node": "Loop over drafts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "fa907c2c-72d2-4cf7-b07e-e9d37005395f",
+  "id": "8b5443684fc249",
+  "tags": []
+}
