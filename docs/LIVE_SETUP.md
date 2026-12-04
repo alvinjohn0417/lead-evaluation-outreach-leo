@@ -62,6 +62,14 @@ Things to know:
 - **The tunnel makes your n8n editor public too.** Use a strong password on your n8n owner account.
 - **Approval buttons:** with `WEBHOOK_URL` on public HTTPS, Approve/Reject are one-tap buttons in the chat, and only your user ID can use them.
   - Without it, n8n falls back to **link buttons** (it logs a warning). Link buttons work, but anyone who gets hold of a link could open it. Don't forward approval messages.
+- **If tapping Approve/Reject does nothing, a stale tap may be blocking the queue.** Telegram delivers every tap for the bot to one address, `<WEBHOOK_URL>webhook-waiting-telegram`, in order. If a tap belongs to a run that has already ended (you stopped or re-ran a test, or n8n restarted), n8n answers **409 Conflict**. Telegram doesn't skip a refused tap: it keeps retrying it, waiting longer each time, and newer taps queue behind it. The waiting node may then fail with "The connection to the server was closed unexpectedly".
+  - To avoid it, don't stop or re-run a test while an approval message is still unanswered, and don't tap buttons on old approval messages.
+  - To check, open `https://api.telegram.org/bot<TOKEN>/getWebhookInfo`. Look for `pending_update_count` above 0 and a `last_error_message` like `Wrong response from the webhook: 409 Conflict`. Also check that `url` starts with your current `WEBHOOK_URL`.
+  - To clear the queue, re-register the same address and drop the queued taps. Run this in the project folder, replacing the tunnel URL with your current `WEBHOOK_URL`:
+    ```powershell
+    $t = ((Select-String '^TELEGRAM_BOT_TOKEN=' .env).Line -split '=',2)[1]; Invoke-RestMethod "https://api.telegram.org/bot$t/setWebhook?url=https://random-words.trycloudflare.com/webhook-waiting-telegram&drop_pending_updates=true"
+    ```
+    Run `getWebhookInfo` again: `pending_update_count` should be 0. Then start a fresh test. The dropped taps don't come back, so decide any run still waiting from the terminal with `py approve.py`.
 
 ## 4. Credentials in n8n
 
@@ -119,6 +127,13 @@ Follow-ups:
    ```
 10. Open **L.E.O. follow-ups (v3)** and click **Execute workflow**. Approve the draft in Telegram; it arrives in your inbox.
 
+### Results of the first live run (2026-12-04, n8n 2.35.7 via npx on Windows, a quick tunnel)
+
+Both flows passed end to end with `SEND_MODE=n8n` and `TEST_RECIPIENT` set:
+
+- **Intake:** form → Telegram approval → Gmail send. The email arrived in the `TEST_RECIPIENT` inbox. The first one landed in **spam**, which is common for a new sender account. Mark it "Not spam" so the next ones land in the inbox.
+- **Follow-ups:** a lead's `follow_up_at` was set to the past, then **L.E.O. follow-ups (v3)** was run and the draft approved in Telegram. The follow-up email arrived, and its outbox row (sequence 1, the first follow-up) was marked `sent`.
+
 ## 7. Day to day
 
 - **Activate** both workflows. The follow-up workflow then runs daily at 09:00, and the form takes leads whenever n8n and the tunnel are running.
@@ -131,7 +146,16 @@ Follow-ups:
   - To resolve it, send the email yourself.
   - Then record it with `POST /outbox/<id>/sent`, body `{"sent_to": "<address>"}`.
 
-## 8. Going live (real leads)
+## 8. Troubleshooting
+
+- **Taps on Approve/Reject do nothing:** see the stuck-queue note in [section 3](#3-the-tunnel-and-webhook_url).
+- **Keep the laptop clock in sync.** Follow-up due times are compared with the current time, and Google sign-in and Telegram's servers can reject requests from a clock that is off. In Windows, turn on **Settings → Time & language → Date & time → Set time automatically**. To sync it right away, run this in an administrator PowerShell:
+  ```powershell
+  w32tm /resync
+  ```
+- **Restart L.E.O. (uvicorn) after editing `.env`.** It reads `.env` once, at start, so changes such as `SEND_MODE` or `TEST_RECIPIENT` take effect only after you stop it (Ctrl+C) and run `py -m uvicorn server:app --host 127.0.0.1 --port 8000` again.
+
+## 9. Going live (real leads)
 
 Only when the test inbox runs have looked right:
 

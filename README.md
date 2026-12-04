@@ -298,7 +298,8 @@ where agent_name = 'leo'
 - **English only.** Prompts, criteria and drafts assume English leads.
 - **Replies and bounces aren't detected.** n8n sends through Gmail (v3), but nothing reads the inbox: a reply is recorded by hand with `POST /leads/{id}/replied` (or `approve.py <id> --replied`), and a bounce isn't noticed.
 - **The quick-tunnel URL changes on every restart.** n8n must then be restarted with the new `WEBHOOK_URL`, and approval prompts sent before that may not resume; a named Cloudflare tunnel fixes it. n8n and L.E.O. also only run while this machine is on.
-- **The v3 n8n workflows are hand-built.** They import into n8n 2.35, and every Code node was checked offline, but they haven't yet run end to end against real Telegram and Gmail credentials; [docs/LIVE_SETUP.md](docs/LIVE_SETUP.md) has the smoke test.
+- **The v3 n8n workflows are hand-built.** They import into n8n 2.35 and passed one live run each (2026-12-04) against real Telegram and Gmail credentials, sending only to the test inbox; [docs/LIVE_SETUP.md](docs/LIVE_SETUP.md) has the smoke test and its results. They haven't yet handled real leads.
+- **Deliverability is untested.** Emails go out from a new Gmail account, and the first test email landed in spam.
 - **Follow-up prompts come one at a time.** n8n's send-and-wait only handles one item, so with several drafts the next Telegram prompt appears after you decide on the previous one.
 - **Tartine Bakery is a flaky case.** In every v2 run where it got `draft_reply` (8 runs in `agent_runs`), the first draft set `uses_finding` to -1 even though research found 2–4 facts, and code rejected it. Once the retry repeated the mistake and the lead fell back to the template, failing the eval. The retry feedback now says what to do ("mention one of them and set uses_finding to its number"), and the two runs since then recovered on the retry. The first draft still gets it wrong every time, so a lead like this costs an extra model call, and a template fallback is still possible. In one earlier v2 run the agent also disqualified Tartine, a hot lead. 34/34 is one run, not a guarantee.
 - **Research quality depends on the web.** Companies that share a name are only told apart by the prompt ("use only results that clearly match"), and small businesses with little online presence get `nothing_found`, which lowers their score.
@@ -308,7 +309,8 @@ where agent_name = 'leo'
 - **Test on real, anonymized leads** to measure real-world tier accuracy, not just consistency.
 - **202 + background job:** `POST /leads` returns `202 Accepted` with a lead id right away and runs the agent in a job queue; the caller polls or gets a webhook.
 - **Reply detection:** a Gmail trigger in n8n that calls `POST /leads/{id}/replied` when a lead answers.
-- **A fixed public URL:** a named Cloudflare tunnel, or n8n hosted in the cloud.
+- **A stable tunnel:** a named Cloudflare tunnel or an ngrok static domain, so `WEBHOOK_URL` and pending approvals survive restarts (or host n8n in the cloud).
+- **Deliverability:** send from your own domain with SPF and DKIM set up, and warm the new sender up gradually, so emails land in the inbox instead of spam.
 - **CRM push:** send approved leads to GoHighLevel or another CRM.
 - Close the DNS rebinding gap by pinning the resolved IP.
 
